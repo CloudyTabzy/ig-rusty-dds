@@ -1,0 +1,15 @@
+# Optional configuration for the Rusty DDS ImageGlass 10 plugin.
+# Copy this file as `dds_encoder.ini` into:
+#   %LocalAppData%\ImageGlass\_plugins\Plugin_RustyDds\dds_encoder.ini
+
+# format = auto | dxt1 | dxt3 | dxt5 | bc7 | rgba8 | bgra8
+format = auto
+
+# container = auto | d3d9 | dx10
+container = auto
+
+# mipmaps = auto | full | none
+mipmaps = auto
+
+# quality = auto | quality | fast
+quality = auto

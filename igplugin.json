@@ -1,0 +1,9 @@
+{
+  "id": "Plugin_RustyDds",
+  "name": "Rusty DDS",
+  "description": "Encodes images to DDS textures (legacy D3D9 DXT1/DXT3/DXT5 and DX10 BC7/RGBA8) using rusty_dds.",
+  "version": "0.1.0",
+  "author": "ImageGlass DDS Plugin",
+  "kind": "Codec",
+  "executable": "ig_rusty_dds.dll"
+}
