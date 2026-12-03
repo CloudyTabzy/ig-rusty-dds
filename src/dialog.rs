@@ -78,8 +78,9 @@ mod win32_ui {
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::HiDpi::{
-        AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetThreadDpiAwarenessContext,
-        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
+        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus,
@@ -87,20 +88,23 @@ mod win32_ui {
         VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-        GetClientRect, GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        IsZoomed, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
-        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, TranslateMessage, UnregisterClassW, CREATESTRUCTW, CS_DBLCLKS,
-        CW_USEDEFAULT, GWLP_USERDATA, GW_OWNER, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND,
-        IDC_SIZEALL, MINMAXINFO, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-        SW_SHOW, SYSTEM_PARAMETERS_INFO_ACTION, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
-        WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-        WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-        WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+        DispatchMessageW, EnumWindows, GetClientRect, GetCursorPos, GetMessageW, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
+        IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        TranslateMessage, UnregisterClassW, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT,
+        GWLP_USERDATA, GW_OWNER, HICON, HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW,
+        IDC_HAND, IDC_SIZEALL, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON,
+        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+        SYSTEM_PARAMETERS_INFO_ACTION, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
+        WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER,
+        WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
     };
 
     use super::{DialogInput, DialogOutcome};
@@ -120,6 +124,69 @@ mod win32_ui {
         quality_options, scale_dip, CanvasTarget, ControlId, DialogLayout, DialogSettingsState,
         PreviewChannelView, PreviewZoom, Rect,
     };
+
+    static PLUGIN_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
+
+    fn load_embedded_icon(desired_px: i32) -> HICON {
+        let data = PLUGIN_ICON_ICO;
+        if data.len() < 6 {
+            return null_mut();
+        }
+        let reserved = u16::from_le_bytes([data[0], data[1]]);
+        let ico_type = u16::from_le_bytes([data[2], data[3]]);
+        let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+        if reserved != 0 || ico_type != 1 || count == 0 || data.len() < 6 + count * 16 {
+            return null_mut();
+        }
+
+        let mut best: Option<(i32, usize, usize)> = None;
+        for i in 0..count {
+            let entry = &data[6 + i * 16..6 + (i + 1) * 16];
+            let w = if entry[0] == 0 { 256i32 } else { i32::from(entry[0]) };
+            let h = if entry[1] == 0 { 256i32 } else { i32::from(entry[1]) };
+            let bytes_in_res =
+                u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            let offset =
+                u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+            if bytes_in_res == 0
+                || offset
+                    .checked_add(bytes_in_res)
+                    .is_none_or(|end| end > data.len())
+            {
+                continue;
+            }
+            let side = w.min(h);
+            let rank = if side == desired_px {
+                0
+            } else if side > desired_px {
+                10_000 + (side - desired_px)
+            } else {
+                20_000 + (desired_px - side)
+            };
+            if best.is_none_or(|cur| rank < cur.0) {
+                best = Some((rank, offset, bytes_in_res));
+            }
+        }
+
+        let Some((_, offset, len)) = best else {
+            return null_mut();
+        };
+        let Ok(len_u32) = u32::try_from(len) else {
+            return null_mut();
+        };
+        let slice = &data[offset..offset + len];
+        unsafe {
+            CreateIconFromResourceEx(
+                slice.as_ptr(),
+                len_u32,
+                1,
+                0x0003_0000,
+                desired_px,
+                desired_px,
+                LR_DEFAULTCOLOR,
+            )
+        }
+    }
 
     pub struct ModalOwnerGuard {
         owner: HWND,
@@ -2726,6 +2793,8 @@ mod win32_ui {
             owner_hwnd: HWND,
             owner_guard: Option<ModalOwnerGuard>,
             main_hwnd: HWND,
+            small_icon: HICON,
+            big_icon: HICON,
         }
 
         impl Drop for WindowCleanupGuard<'_, '_> {
@@ -2758,6 +2827,12 @@ mod win32_ui {
                         SetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA, 0);
                         DestroyWindow(self.main_hwnd);
                     }
+                    if !self.small_icon.is_null() {
+                        DestroyIcon(self.small_icon);
+                    }
+                    if !self.big_icon.is_null() {
+                        DestroyIcon(self.big_icon);
+                    }
                     if self.popup_registered {
                         UnregisterClassW(self.popup_cls_w.as_ptr(), self.hinst);
                     }
@@ -2777,6 +2852,8 @@ mod win32_ui {
             owner_hwnd,
             owner_guard: None,
             main_hwnd: null_mut(),
+            small_icon: null_mut(),
+            big_icon: null_mut(),
         };
 
         let title_w = utf16_null(&format!("Save DDS — {file_name}"));
@@ -2812,6 +2889,29 @@ mod win32_ui {
             GetClientRect(main_hwnd, &mut client_rc);
         }
         let actual_dpi = unsafe { GetDpiForWindow(main_hwnd) };
+        let icon_dpi = actual_dpi.max(96);
+        let sm_cx = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, icon_dpi) }.clamp(16, 64);
+        let lg_cx = unsafe { GetSystemMetricsForDpi(SM_CXICON, icon_dpi) }.clamp(32, 256);
+        cleanup_guard.small_icon = load_embedded_icon(sm_cx);
+        cleanup_guard.big_icon = load_embedded_icon(lg_cx);
+        unsafe {
+            if !cleanup_guard.small_icon.is_null() {
+                SendMessageW(
+                    main_hwnd,
+                    WM_SETICON,
+                    ICON_SMALL as usize,
+                    cleanup_guard.small_icon as isize,
+                );
+            }
+            if !cleanup_guard.big_icon.is_null() {
+                SendMessageW(
+                    main_hwnd,
+                    WM_SETICON,
+                    ICON_BIG as usize,
+                    cleanup_guard.big_icon as isize,
+                );
+            }
+        }
         {
             let mut ctrl = ctrl_cell.borrow_mut();
             ctrl.main_hwnd = main_hwnd;
@@ -3215,6 +3315,17 @@ mod win32_ui {
             assert_eq!(ctrl.state.selected_mip, 0);
             assert_eq!(ctrl.state.zoom, PreviewZoom::Zoom2x);
             assert_eq!(ctrl.state.pan, saved_pan);
+        }
+
+        #[test]
+        fn embedded_ico_loads_small_and_big_icons_cleanly() {
+            for sz in [16, 24, 32, 48] {
+                let hicon = load_embedded_icon(sz);
+                assert!(!hicon.is_null(), "failed to load {sz}px embedded icon from assets/icon.ico");
+                unsafe {
+                    assert_ne!(DestroyIcon(hicon), 0);
+                }
+            }
         }
     }
 }

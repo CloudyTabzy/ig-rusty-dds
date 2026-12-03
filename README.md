@@ -1,4 +1,10 @@
-# Rusty DDS (`v1.1.0`) — ImageGlass 10 Native Codec Plugin
+<p align="center">
+  <img src="assets/logo_256.png" width="128" height="128" alt="Rusty DDS Logo" />
+</p>
+
+# Rusty DDS (`v1.1.2`) — ImageGlass 10 Native Codec Plugin
+
+> Original logo artwork in [`assets/logo.svg`](assets/logo.svg), [`assets/logo.png`](assets/logo.png), [`assets/logo_256.png`](assets/logo_256.png), and [`assets/icon.ico`](assets/icon.ico) (MIT License; distinct from the trademarked ImageGlass name and logo).
 
 A pure-Rust native codec plugin (`ig_rusty_dds.dll`) that adds high-speed **.dds** decoding and **Save As** (`Ctrl+Shift+S`) encoding to **ImageGlass 10** using [`rusty_dds`](https://github.com/Remade-With-Rust/rusty_dds), featuring an ImageGlass-themed interactive export & live mipmap preview dialog.
 
@@ -52,7 +58,13 @@ show_dialog = true  # true | false (hold Shift while saving to override once)
 - **Canceling Save in ImageGlass 10:** Clicking **Cancel** (or pressing `Esc`) returns `IGStatus::Canceled` cleanly without creating or modifying the target `.dds` file. However, `ImageGlass.exe` (`10.1.0.1128`) currently treats any `Canceled` status returned by a save codec as an error (`"Could not save image — IGE: 'Rusty DDS' could not write the image. codec returned Canceled"`) because ImageGlass's own internal `CancellationToken` was not signaled, and there is no host API for a plugin to cancel the save silently.
 - **DXT1 (BC1) 1-bit Alpha:** `rusty_dds 0.11.6` encodes BC1 in 4-color opaque mode, so `DXT1` exports opaque RGB (with transparent white pixels normalized cleanly so they do not turn into black punch-through blocks); select `DXT3`, `DXT5`, `BC7`, `BGRA8`, or `RGBA8` when preserving alpha.
 
-## Changelog (`v1.1.0`)
+## Changelog
+
+### `v1.1.2`
+- **Base-Anchored Mipmap Zoom & Pan:** Lower mip levels (`Mip 1..N`) now render scaled to the base (`Mip 0`) image dimensions rather than shrinking on the canvas when scrolled, keeping zoom (`1:1` / `2:1` / `4:1` / `Fit`) and pan crops locked while inspecting texel pixelation across mipmaps.
+- **Original Rusty DDS Logo & Window Icon:** Added original frosted-blue squircle + stylized `DDS` + mipmap-pyramid icon assets (`assets/logo.svg`, `assets/logo.png`, `assets/logo_256.png`, `assets/icon.ico`) and embedded the multi-resolution `.ico` into the **Save DDS** dialog titlebar.
+
+### `v1.1.0`
 
 - **Fixed Dropdown Option Selection:** Clicking items inside the **Texture Format**, **Header Container**, **Mipmaps**, **Encoder Quality**, and **Alpha Mode** popup menus now reliably updates selection without deactivating or prematurely dismissing the popup (`MA_NOACTIVATE`, proper capture release order, and double-click/focus hardening).
 - **Hardened Win32 UI & Theme Parsing:** Eliminated `WndProc` aliasing/re-entrancy hazards via `RefCell` + `catch_unwind` + RAII cleanup guards, added Per-Monitor DPI v2 & multi-monitor saved-bounds clamping, and replaced substring theme matching with token-aware JSON parsing and proper CSS hex alpha compositing.

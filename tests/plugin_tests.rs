@@ -1055,16 +1055,16 @@ fn dialog_window_opens_renders_and_cancels_cleanly() {
 }
 
 #[test]
-fn plugin_version_is_1_1_0_across_metadata() {
+fn plugin_version_is_1_1_2_across_metadata() {
     let _host_guard = lock_unpoisoned(&HOST_CORE_TEST_LOCK);
     let host = test_host_api();
     unsafe {
         let plugin_api = ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, host);
         assert!(!plugin_api.is_null());
         let plugin = &*plugin_api;
-        assert_eq!(ig_str_to_string(plugin.info.version), "1.1.0");
+        assert_eq!(ig_str_to_string(plugin.info.version), "1.1.2");
     }
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.2");
 }
 
 #[test]

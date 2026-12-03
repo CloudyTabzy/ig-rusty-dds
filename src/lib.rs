@@ -45,7 +45,7 @@ macro_rules! utf16_lit {
 
 static PLUGIN_ID: &[u16] = utf16_lit!("Plugin_RustyDds");
 static PLUGIN_NAME: &[u16] = utf16_lit!("Rusty DDS");
-static PLUGIN_VERSION: &[u16] = utf16_lit!("1.1.0");
+static PLUGIN_VERSION: &[u16] = utf16_lit!("1.1.2");
 static CODEC_ID: &[u16] = utf16_lit!("plugin.rusty_dds");
 static CODEC_NAME: &[u16] = utf16_lit!("Rusty DDS");
 static EXT_DDS: &[u16] = utf16_lit!(".dds");
