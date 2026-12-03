@@ -115,9 +115,9 @@ mod win32_ui {
     };
     use crate::theme::{load_theme, RgbColor, ThemePalette};
     use crate::ui_layout::{
-        alpha_options, blend_preview_canvas, clamp_preview_pan, container_options, format_options,
-        format_summary_lines, mipmap_label, mipmap_options, option_label, quality_options,
-        scale_dip, CanvasTarget, ControlId, DialogLayout, DialogSettingsState,
+        alpha_options, blend_preview_canvas_for_base, clamp_preview_pan, container_options,
+        format_options, format_summary_lines, mipmap_label, mipmap_options, option_label,
+        quality_options, scale_dip, CanvasTarget, ControlId, DialogLayout, DialogSettingsState,
         PreviewChannelView, PreviewZoom, Rect,
     };
 
@@ -552,17 +552,12 @@ mod win32_ui {
         }
 
         fn clamp_current_pan(&mut self) {
-            let (mw, mh) = if self.state.show_original {
-                (self.input.width, self.input.height)
-            } else {
-                mip_dims(self.input.width, self.input.height, self.state.selected_mip)
-            };
             let inner = self.layout.preview_canvas.inset(1, 1);
             self.state.pan = clamp_preview_pan(
                 inner.w,
                 inner.h,
-                mw,
-                mh,
+                self.input.width,
+                self.input.height,
                 self.state.zoom,
                 self.state.pan.0,
                 self.state.pan.1,
@@ -1297,12 +1292,13 @@ mod win32_ui {
                 } else {
                     (None, false, false)
                 };
-                blend_preview_canvas(
+                blend_preview_canvas_for_base(
                     canvas.pixels,
                     canvas.width,
                     canvas.height,
                     inner_canvas,
                     mip_arg,
+                    Some((self.input.width, self.input.height)),
                     &pal,
                     self.state.show_checkerboard,
                     self.state.zoom,
@@ -2174,8 +2170,14 @@ mod win32_ui {
                 WM_MOUSEWHEEL => {
                     let delta = ((wparam >> 16) & 0xFFFF) as i16;
                     let ctrl_down = (wparam & 0x0008) != 0;
-                    let mut pt = POINT { x: 0, y: 0 };
-                    if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                    let (sx, sy) = signed_xy(lparam);
+                    let mut pt = POINT { x: sx, y: sy };
+                    let has_pt = if lparam == 0 {
+                        GetCursorPos(&mut pt) != 0
+                    } else {
+                        true
+                    };
+                    if has_pt && ScreenToClient(hwnd, &mut pt) != 0 {
                         if let Ok(mut ctrl) = cell.try_borrow_mut() {
                             if ctrl.layout.preview_canvas.contains(pt.x, pt.y) {
                                 if ctrl_down {
@@ -3118,6 +3120,101 @@ mod win32_ui {
             };
             assert!(!dib.ensure_size(64, 64));
             assert!(dib.bitmap.is_null());
+        }
+
+        #[test]
+        fn dialog_controller_mip_step_keeps_zoom_and_pan() {
+            let rgba = vec![128u8; 4 * 4 * 4];
+            let dest = PathBuf::from("mip_zoom.dds");
+            let input = DialogInput {
+                rgba: &rgba,
+                width: 1225,
+                height: 1070,
+                preserve_alpha: false,
+                has_real_alpha: false,
+                host_quality: 100,
+                source_meta: None,
+                dest_path: &dest,
+                host_config_dir: None,
+                initial_config: EncoderConfig::default(),
+                is_canceled: &|| false,
+            };
+            let plan = resolve_encode_plan(
+                1225,
+                1070,
+                false,
+                100,
+                false,
+                None,
+                EncoderConfig::default(),
+            );
+            let mut ctrl = DialogController {
+                input: &input,
+                palette: crate::theme::build_palette(true, None, 10),
+                state: DialogSettingsState::from_resolved(plan, EncoderConfig::default(), false),
+                plan,
+                layout: DialogLayout::compute(960, 672, 96),
+                dpi: 96,
+                fonts: UiFonts::for_dpi(96),
+                main_dib: DibSurface::new(),
+                popup: PopupMenuState {
+                    hwnd: null_mut(),
+                    dib: DibSurface::new(),
+                    open_kind: None,
+                    hover_index: None,
+                    items: Vec::new(),
+                    mip_values: Vec::new(),
+                },
+                main_hwnd: null_mut(),
+                hovered: None,
+                pressed: None,
+                focused: None,
+                dragging_pan: false,
+                drag_last: (0, 0),
+                tracking_main_leave: false,
+                tracking_popup_leave: false,
+                active_gen: 1,
+                job_gen: Arc::new(AtomicU64::new(1)),
+                cancel_worker: Arc::new(AtomicBool::new(false)),
+                job_tx: None,
+                latest_outcome: Arc::new(Mutex::new(None)),
+                ready_preview: None,
+                mip_cache: HashMap::new(),
+                latest_psnr_db: None,
+                last_error: None,
+                captured_bounds: None,
+                pending_save: false,
+                hwnd_destroyed: false,
+                container_explicit: false,
+                pending_popup_op: None,
+                outcome: None,
+                subtitle_text: String::new(),
+            };
+
+            // Click Zoom twice -> 2:1, and pan to inspect an off-center area
+            ctrl.handle_control_click(ControlId::ZoomToggleBtn);
+            ctrl.handle_control_click(ControlId::ZoomToggleBtn);
+            assert_eq!(ctrl.state.zoom, PreviewZoom::Zoom2x);
+            ctrl.state.pan = (400, -350);
+            ctrl.clamp_current_pan();
+            let saved_pan = ctrl.state.pan;
+            assert_eq!(saved_pan, (400, -350));
+
+            // Scroll down to Mip 5 (38x33): Zoom and Pan must NOT reset/shrink!
+            for _ in 0..5 {
+                ctrl.step_mip(1);
+            }
+            assert_eq!(ctrl.state.selected_mip, 5);
+            assert_eq!(ctrl.state.zoom, PreviewZoom::Zoom2x);
+            assert_eq!(ctrl.state.pan, saved_pan);
+
+            // Scroll back up to Mip 0: Pan must still match!
+            for _ in 0..5 {
+                ctrl.step_mip(-1);
+            }
+            assert_eq!(ctrl.state.selected_mip, 0);
+            assert_eq!(ctrl.state.zoom, PreviewZoom::Zoom2x);
+            assert_eq!(ctrl.state.pan, saved_pan);
         }
     }
 }

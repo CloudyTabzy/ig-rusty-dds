@@ -658,6 +658,37 @@ pub fn blend_preview_canvas(
     channel_view: PreviewChannelView,
     is_premultiplied: bool,
 ) {
+    blend_preview_canvas_for_base(
+        dst_bgra,
+        canvas_w,
+        canvas_h,
+        canvas_rect,
+        mip_rgba,
+        None,
+        palette,
+        show_checkerboard,
+        zoom,
+        pan,
+        channel_view,
+        is_premultiplied,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn blend_preview_canvas_for_base(
+    dst_bgra: &mut [u32],
+    canvas_w: usize,
+    canvas_h: usize,
+    canvas_rect: Rect,
+    mip_rgba: Option<(&[u8], u32, u32)>,
+    base_dims: Option<(u32, u32)>,
+    palette: &ThemePalette,
+    show_checkerboard: bool,
+    zoom: PreviewZoom,
+    pan: (i32, i32),
+    channel_view: PreviewChannelView,
+    is_premultiplied: bool,
+) {
     let mut target = CanvasTarget {
         pixels: dst_bgra,
         width: canvas_w,
@@ -675,6 +706,12 @@ pub fn blend_preview_canvas(
     if src_rgba.len() < expected_len {
         return;
     }
+
+    // Anchor magnification and fitted box to the base (Mip 0) image dimensions so scrolling down
+    // to lower mipmaps keeps the exact same visual image size, zoom, and pan crop.
+    let (ref_w, ref_h) = base_dims
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((src_w, src_h));
 
     let cell_size = palette.checkerboard_size.max(2) as i32;
     let c1 = palette.checker1;
@@ -724,14 +761,17 @@ pub fn blend_preview_canvas(
         let (clamped_x, clamped_y) = clamp_preview_pan(
             canvas_rect.w,
             canvas_rect.h,
-            src_w,
-            src_h,
+            ref_w,
+            ref_h,
             zoom,
             pan.0,
             pan.1,
         );
-        let disp_w = (src_w as i64 * scale as i64).min(i32::MAX as i64) as i32;
-        let disp_h = (src_h as i64 * scale as i64).min(i32::MAX as i64) as i32;
+        let disp_w = (ref_w as i64 * scale as i64).min(i32::MAX as i64) as i32;
+        let disp_h = (ref_h as i64 * scale as i64).min(i32::MAX as i64) as i32;
+        if disp_w <= 0 || disp_h <= 0 {
+            return;
+        }
 
         let (draw_x, draw_w, start_disp_x) = if disp_w <= canvas_rect.w {
             (canvas_rect.x + (canvas_rect.w - disp_w) / 2, disp_w, 0i32)
@@ -753,7 +793,8 @@ pub fn blend_preview_canvas(
             if py < 0 || py >= canvas_h as i32 {
                 continue;
             }
-            let sy = (((start_disp_y + row) as u32) / scale).min(src_h - 1);
+            let sy = ((((start_disp_y + row) as u64) * (src_h as u64)) / (disp_h as u64))
+                .min(src_h as u64 - 1) as u32;
             let src_row_off = sy as usize * src_w as usize;
             let dst_row = py as usize * canvas_w;
 
@@ -762,7 +803,8 @@ pub fn blend_preview_canvas(
                 if px < 0 || px >= canvas_w as i32 {
                     continue;
                 }
-                let sx = (((start_disp_x + col) as u32) / scale).min(src_w - 1);
+                let sx = ((((start_disp_x + col) as u64) * (src_w as u64)) / (disp_w as u64))
+                    .min(src_w as u64 - 1) as u32;
                 let idx = (src_row_off + sx as usize) * 4;
                 target.pixels[dst_row + px as usize] = compose_pixel(
                     row,
@@ -780,8 +822,8 @@ pub fn blend_preview_canvas(
     // Fit mode
     let cw = canvas_rect.w as f64;
     let ch = canvas_rect.h as f64;
-    let sw = src_w as f64;
-    let sh = src_h as f64;
+    let sw = ref_w as f64;
+    let sh = ref_h as f64;
     let scale = (cw / sw).min(ch / sh);
     let draw_w = (sw * scale).round().clamp(1.0, cw) as i32;
     let draw_h = (sh * scale).round().clamp(1.0, ch) as i32;
@@ -794,7 +836,7 @@ pub fn blend_preview_canvas(
         if py < 0 || py >= canvas_h as i32 {
             continue;
         }
-        let sy0 = ((row as u64 * src_h as u64) / draw_h as u64) as u32;
+        let sy0 = ((row as u64 * src_h as u64) / draw_h as u64).min(src_h as u64 - 1) as u32;
         let sy1 = if downsample {
             (((row + 1) as u64 * src_h as u64) / draw_h as u64).clamp(sy0 as u64 + 1, src_h as u64)
                 as u32
@@ -808,7 +850,7 @@ pub fn blend_preview_canvas(
             if px < 0 || px >= canvas_w as i32 {
                 continue;
             }
-            let sx0 = ((col as u64 * src_w as u64) / draw_w as u64) as u32;
+            let sx0 = ((col as u64 * src_w as u64) / draw_w as u64).min(src_w as u64 - 1) as u32;
             let (r, g, b, a) = if !downsample {
                 let idx = ((sy0 as usize * src_w as usize) + sx0 as usize) * 4;
                 (

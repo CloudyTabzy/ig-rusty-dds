@@ -3453,3 +3453,189 @@ fn dialog_shift_override_opens_dialog_even_when_show_dialog_false() {
     assert_eq!(st, status::CANCELED);
     assert!(!out_path.exists());
 }
+
+
+#[test]
+fn preview_zoom_keeps_lower_mips_at_base_scale_and_preserves_pan() {
+    let pal = build_palette(true, None, 4);
+
+    // Base image is 16x16 (e.g. Mip 0); Mip 3 is 2x2:
+    // Top row: [Red, Green], Bottom row: [Blue, White]
+    let mip3 = [
+        255u8, 0, 0, 255, 0, 255, 0, 255, // row 0: red, green
+        0, 0, 255, 255, 255, 255, 255, 255, // row 1: blue, white
+    ];
+    let canvas_w = 16usize;
+    let canvas_h = 16usize;
+    let mut fb = vec![0u32; canvas_w * canvas_h];
+    let rect = Rect::new(0, 0, 16, 16);
+
+    // At Zoom2x anchored to base 16x16, virtual image size is 32x32 (identical to Mip 0 at 2:1),
+    // NOT 2x2 * 2 = 4x4. Centered at pan (0, 0), every pixel of the 16x16 viewport is covered:
+    // rows 0..8 left half = red, right half = green; rows 8..16 left half = blue, right half = white.
+    blend_preview_canvas_for_base(
+        &mut fb,
+        canvas_w,
+        canvas_h,
+        rect,
+        Some((&mip3, 2, 2)),
+        Some((16, 16)),
+        &pal,
+        false,
+        PreviewZoom::Zoom2x,
+        (0, 0),
+        PreviewChannelView::Rgba,
+        false,
+    );
+    assert_eq!(fb[0], RgbColor::new(255, 0, 0).to_bgra_u32());
+    assert_eq!(fb[15], RgbColor::new(0, 255, 0).to_bgra_u32());
+    assert_eq!(fb[15 * canvas_w], RgbColor::new(0, 0, 255).to_bgra_u32());
+    assert_eq!(
+        fb[15 * canvas_w + 15],
+        RgbColor::new(255, 255, 255).to_bgra_u32()
+    );
+
+    // Panning to the top-left corner at pan=(8, 8) (valid for 32x32 base inside 16x16 viewport)
+    // must show exclusively mip3 top-left Red texel across the entire 16x16 viewport.
+    let clamped = clamp_preview_pan(16, 16, 16, 16, PreviewZoom::Zoom2x, 8, 8);
+    assert_eq!(clamped, (8, 8));
+    blend_preview_canvas_for_base(
+        &mut fb,
+        canvas_w,
+        canvas_h,
+        rect,
+        Some((&mip3, 2, 2)),
+        Some((16, 16)),
+        &pal,
+        false,
+        PreviewZoom::Zoom2x,
+        clamped,
+        PreviewChannelView::Rgba,
+        false,
+    );
+    assert!(
+        fb.iter().all(|&px| px == RgbColor::new(255, 0, 0).to_bgra_u32()),
+        "panned Zoom2x view on 2x2 mip3 must remain magnified to Mip 0's 32x32 virtual size"
+    );
+
+    // Fit mode with NPOT-rounded mip keeps base aspect ratio box (e.g., 16x8 base -> 16x8 draw rect
+    // even when low mip is 2x1, and uses crisp nearest-neighbor upsampling for texel blocks).
+    let mip_wide = [200u8, 100, 50, 255, 10, 20, 30, 255]; // 2x1
+    blend_preview_canvas_for_base(
+        &mut fb,
+        canvas_w,
+        canvas_h,
+        rect,
+        Some((&mip_wide, 2, 1)),
+        Some((16, 8)),
+        &pal,
+        false,
+        PreviewZoom::Fit,
+        (0, 0),
+        PreviewChannelView::Rgba,
+        false,
+    );
+    // Rows 0..4 and 12..16 are letterbox preview_bg; center row 8 left/right are mip colors
+    assert_eq!(fb[0], pal.preview_bg.to_bgra_u32());
+    assert_eq!(fb[8 * canvas_w + 1], RgbColor::new(200, 100, 50).to_bgra_u32());
+    assert_eq!(fb[8 * canvas_w + 14], RgbColor::new(10, 20, 30).to_bgra_u32());
+}
+
+#[cfg(windows)]
+#[test]
+fn dialog_zoomed_mip_scroll_preserves_zoom_and_pan() {
+    let _dlg_guard = lock_unpoisoned(&DIALOG_TEST_LOCK);
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, SendMessageW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL,
+    };
+
+    // Large 1280x1024 RGBA image so Mip 0..6 cover huge -> tiny texels, exercising real Zoom2x pan + wheel scroll.
+    let mut rgba = vec![0u8; 1280 * 1024 * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[220, 140, 40, 255]);
+    }
+    let tmp = TempDir::new("zoomed_mip_scroll");
+    let out_path = tmp.join("zoomed_mip_scroll.dds");
+    let fallback_cancel = AtomicBool::new(false);
+
+    let outcome = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _cancel_guard = win_test_ui::CancelOnDrop(&fallback_cancel);
+            let main_hwnd =
+                win_test_ui::find_visible_dialog_by_title("Save DDS — zoomed_mip_scroll.dds");
+            if main_hwnd.is_null() {
+                fallback_cancel.store(true, Ordering::SeqCst);
+                return;
+            }
+            let mut cr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let dpi = unsafe {
+                GetClientRect(main_hwnd, &mut cr);
+                GetDpiForWindow(main_hwnd).max(96)
+            };
+            let lay = DialogLayout::compute(cr.right, cr.bottom, dpi);
+
+            // Click Zoom twice -> Zoom: 2:1
+            let zx = lay.zoom_btn.x + lay.zoom_btn.w / 2;
+            let zy = lay.zoom_btn.y + lay.zoom_btn.h / 2;
+            win_test_ui::click_client(main_hwnd, zx, zy);
+            win_test_ui::click_client(main_hwnd, zx, zy);
+
+            // Drag inside preview canvas to pan away from center
+            let px = lay.preview_canvas.x + lay.preview_canvas.w / 2;
+            let py = lay.preview_canvas.y + lay.preview_canvas.h / 2;
+            unsafe {
+                let lp0 = (((py & 0xFFFF) << 16) | (px & 0xFFFF)) as isize;
+                let lp1 = ((((py + 60) & 0xFFFF) << 16) | ((px + 80) & 0xFFFF)) as isize;
+                SendMessageW(main_hwnd, WM_LBUTTONDOWN, 1, lp0);
+                SendMessageW(main_hwnd, WM_MOUSEMOVE, 1, lp1);
+                SendMessageW(main_hwnd, WM_LBUTTONUP, 0, lp1);
+
+                // Scroll wheel down 5 ticks over preview canvas (lparam holds screen coords)
+                let mut pt = POINT { x: px, y: py };
+                ClientToScreen(main_hwnd, &mut pt);
+                let wheel_lp = (((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)) as isize;
+                let neg_delta = (-120i16 as u16 as usize) << 16;
+                let pos_delta = (120i16 as u16 as usize) << 16;
+                for _ in 0..5 {
+                    SendMessageW(main_hwnd, WM_MOUSEWHEEL, neg_delta, wheel_lp);
+                }
+                for _ in 0..5 {
+                    SendMessageW(main_hwnd, WM_MOUSEWHEEL, pos_delta, wheel_lp);
+                }
+                SendMessageW(main_hwnd, WM_KEYDOWN, VK_RETURN as usize, 0);
+            }
+        });
+
+        let input = DialogInput {
+            rgba: &rgba,
+            width: 1280,
+            height: 1024,
+            preserve_alpha: false,
+            has_real_alpha: false,
+            host_quality: 100,
+            source_meta: None,
+            dest_path: &out_path,
+            host_config_dir: None,
+            initial_config: EncoderConfig {
+                format: FormatSetting::Dxt1,
+                quality: QualitySetting::Fast,
+                mipmaps: MipmapSetting::Full,
+                ..EncoderConfig::default()
+            },
+            is_canceled: &|| fallback_cancel.load(Ordering::Relaxed),
+        };
+        show_export_dialog(&input)
+    });
+
+    assert!(matches!(outcome, DialogOutcome::Save { .. }));
+}

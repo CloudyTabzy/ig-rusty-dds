@@ -22,7 +22,7 @@ When saving any image as `.dds` in ImageGlass (when `show_dialog = true`, or whi
 - **Alpha Mode & Color Space:** `Straight`, `Premultiplied`, or `Opaque` (on alpha-capable formats) plus `sRGB` toggle (on `DX10` color formats)
 - **Quality Metrics & Live Preview:**
   - Shows output byte size, encode duration, and **Mip 0 PSNR (dB / Lossless)** in the summary card.
-  - Step mips (`<` / `>`, `Left` / `Right`, or mouse wheel over canvas).
+  - Step mips (`<` / `>`, `Left` / `Right`, or mouse wheel over canvas) while keeping your current zoom scale and pan position anchored to Mip 0 so pixelation across mip levels can be inspected directly at the same zoom.
   - Toggle **Alpha** (`A`) channel grayscale view, **Orig** (`O`) source comparison, and **Checker** transparency background.
   - Cycle zoom **Fit / 1:1 / 2:1 / 4:1** (`Z`, `Ctrl+Wheel`, or double-click preview canvas) and **click-drag to pan** when zoomed in.
   - Full keyboard accessibility (`Tab` / `Shift+Tab` focus ring, `Space`, `Enter`, `Esc`) and Per-Monitor DPI v2 support with persisted window position/size (`bounds`).
