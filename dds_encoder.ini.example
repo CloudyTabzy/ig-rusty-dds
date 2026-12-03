@@ -1,4 +1,4 @@
-# Optional configuration for the Rusty DDS ImageGlass 10 plugin (v1.0.0).
+# Optional configuration for the Rusty DDS ImageGlass 10 plugin (v1.1.0).
 # Copy this file as `dds_encoder.ini` into:
 #   %LocalAppData%\ImageGlass\_plugins\Plugin_RustyDds\dds_encoder.ini
 

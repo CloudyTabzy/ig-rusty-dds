@@ -9,9 +9,13 @@ pub mod theme;
 pub mod ui_layout;
 
 use std::ffi::c_void;
-use std::mem::{offset_of, size_of};
+#[cfg(windows)]
+use std::ffi::OsString;
+use std::mem::{align_of, offset_of, size_of};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStringExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
 use abi::{
@@ -29,6 +33,7 @@ macro_rules! utf16_lit {
             let mut out = [0u16; LEN];
             let mut i = 0;
             while i < LEN {
+                assert!(bytes[i] < 0x80, "utf16_lit! requires ASCII");
                 out[i] = bytes[i] as u16;
                 i += 1;
             }
@@ -40,7 +45,7 @@ macro_rules! utf16_lit {
 
 static PLUGIN_ID: &[u16] = utf16_lit!("Plugin_RustyDds");
 static PLUGIN_NAME: &[u16] = utf16_lit!("Rusty DDS");
-static PLUGIN_VERSION: &[u16] = utf16_lit!("1.0.0");
+static PLUGIN_VERSION: &[u16] = utf16_lit!("1.1.0");
 static CODEC_ID: &[u16] = utf16_lit!("plugin.rusty_dds");
 static CODEC_NAME: &[u16] = utf16_lit!("Rusty DDS");
 static EXT_DDS: &[u16] = utf16_lit!(".dds");
@@ -82,30 +87,48 @@ unsafe fn host_log(level: i32, msg: &str) {
 }
 
 unsafe fn host_config_dir() -> Option<PathBuf> {
+    const MAX_CONFIG_DIR_UNITS: usize = 32_768;
+
     let core = current_host_core()?;
     let get_dir = core.get_config_directory?;
 
-    let mut buf = vec![0u16; 512];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(512).ok()?;
+    buf.resize(512, 0);
+
     let needed = get_dir(buf.as_mut_ptr(), buf.len() as i32);
-    if needed <= 0 {
+    if needed <= 0 || needed as usize > MAX_CONFIG_DIR_UNITS {
         return None;
     }
-    if (needed as usize) > buf.len() {
-        buf.resize(needed as usize, 0);
+
+    let actual_len = if (needed as usize) > buf.len() {
+        let cap = needed as usize;
+        buf.try_reserve_exact(cap - buf.len()).ok()?;
+        buf.resize(cap, 0);
         let written = get_dir(buf.as_mut_ptr(), buf.len() as i32);
         if written <= 0 || (written as usize) > buf.len() {
             return None;
         }
-        buf.truncate(written as usize);
+        written as usize
     } else {
-        buf.truncate(needed as usize);
+        needed as usize
+    };
+
+    let end = buf[..actual_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(actual_len);
+    if end == 0 {
+        return None;
     }
 
-    let s = String::from_utf16_lossy(&buf);
-    if s.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(s))
+    #[cfg(windows)]
+    {
+        Some(PathBuf::from(OsString::from_wide(&buf[..end])))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
     }
 }
 
@@ -195,19 +218,44 @@ pub unsafe extern "C" fn ig_plugin_get_api(
     host_api: *const IGHostApi,
 ) -> *const IGPluginApi {
     let res = catch_unwind(AssertUnwindSafe(|| {
-        if host_abi_version / 1_000_000 != IG_PLUGIN_ABI_MAJOR {
-            return std::ptr::null();
-        }
-        let min_host_size = (offset_of!(IGHostApi, core) + size_of::<*const c_void>()) as i32;
-        if host_api.is_null()
-            || (*host_api).struct_size < min_host_size
-            || (*host_api).core.is_null()
+        const ABI_1_3_0: i32 = 1_003_000;
+
+        if host_abi_version < 1_000_000
+            || host_abi_version / 1_000_000 != IG_PLUGIN_ABI_MAJOR
         {
             return std::ptr::null();
         }
+        let min_host_size = (offset_of!(IGHostApi, core) + size_of::<*const c_void>()) as i32;
+        if host_api.is_null() || !(host_api as usize).is_multiple_of(align_of::<IGHostApi>()) {
+            return std::ptr::null();
+        }
+        if (*host_api).struct_size < min_host_size
+            || (*host_api).abi_version < 1_000_000
+            || (*host_api).abi_version / 1_000_000 != IG_PLUGIN_ABI_MAJOR
+        {
+            return std::ptr::null();
+        }
+        let core_ptr = (*host_api).core;
+        if core_ptr.is_null() || !(core_ptr as usize).is_multiple_of(align_of::<IGHostCoreApi>()) {
+            return std::ptr::null();
+        }
+
+        let effective_abi = host_abi_version.min((*host_api).abi_version);
+        let copied_core = IGHostCoreApi {
+            log: std::ptr::addr_of!((*core_ptr).log).read(),
+            alloc: std::ptr::addr_of!((*core_ptr).alloc).read(),
+            free: std::ptr::addr_of!((*core_ptr).free).read(),
+            is_cancellation_requested: std::ptr::addr_of!((*core_ptr).is_cancellation_requested)
+                .read(),
+            get_config_directory: if effective_abi >= ABI_1_3_0 {
+                std::ptr::addr_of!((*core_ptr).get_config_directory).read()
+            } else {
+                None
+            },
+        };
 
         if let Ok(mut guard_core) = HOST_CORE.write() {
-            *guard_core = Some(*(*host_api).core);
+            *guard_core = Some(copied_core);
         }
         let _ = init_capability();
         let _ = init_codec_api();
@@ -276,7 +324,8 @@ unsafe extern "C" fn codec_can_handle_signature(signature: *const u8, length: i3
         if signature.is_null() || length < 4 {
             return 0;
         }
-        let slice = std::slice::from_raw_parts(signature, length as usize);
+        let inspect_len = (length as usize).min(4);
+        let slice = std::slice::from_raw_parts(signature, inspect_len);
         i32::from(dds_decode::can_handle_dds_signature(slice))
     }));
     res.unwrap_or(0)
@@ -288,15 +337,12 @@ unsafe extern "C" fn codec_load_metadata(
     cancellation: *mut c_void,
 ) -> IGStatus {
     guard(status::INTERNAL, || {
-        let Some(path_str) = file_path.to_string_lossy() else {
+        let Some(path) = file_path.to_path_buf() else {
             return status::INVALID_ARG;
         };
-        if path_str.is_empty() {
-            return status::INVALID_ARG;
-        }
         let core = current_host_core();
         let cancel_check = || is_canceled(core.as_ref(), cancellation);
-        dds_decode::load_metadata_from_path(Path::new(&path_str), out_image_info, &cancel_check)
+        dds_decode::load_metadata_from_path(&path, out_image_info, &cancel_check)
     })
 }
 
@@ -307,20 +353,12 @@ unsafe extern "C" fn codec_decode_static_raster(
     cancellation: *mut c_void,
 ) -> IGStatus {
     guard(status::INTERNAL, || {
-        let Some(path_str) = file_path.to_string_lossy() else {
+        let Some(path) = file_path.to_path_buf() else {
             return status::INVALID_ARG;
         };
-        if path_str.is_empty() {
-            return status::INVALID_ARG;
-        }
         let core = current_host_core();
         let cancel_check = || is_canceled(core.as_ref(), cancellation);
-        dds_decode::decode_static_raster_from_path(
-            Path::new(&path_str),
-            frame_index,
-            out_buffer,
-            &cancel_check,
-        )
+        dds_decode::decode_static_raster_from_path(&path, frame_index, out_buffer, &cancel_check)
     })
 }
 
@@ -337,12 +375,9 @@ unsafe extern "C" fn codec_encode_static_raster(
     cancellation: *mut c_void,
 ) -> IGStatus {
     guard(status::INTERNAL, || {
-        let Some(dest_str) = dest_file_path.to_string_lossy() else {
+        let Some(dest_path) = dest_file_path.to_path_buf() else {
             return status::INVALID_ARG;
         };
-        if dest_str.is_empty() {
-            return status::INVALID_ARG;
-        }
 
         let core = current_host_core();
         let cfg_dir = host_config_dir();
@@ -350,7 +385,7 @@ unsafe extern "C" fn codec_encode_static_raster(
         let cancel_check = || is_canceled(core.as_ref(), cancellation);
 
         let st = dds_encode::encode_to_path(
-            Path::new(&dest_str),
+            &dest_path,
             source,
             options,
             cfg,
@@ -361,7 +396,10 @@ unsafe extern "C" fn codec_encode_static_raster(
         if st != status::OK && st != status::UNSUPPORTED && st != status::CANCELED {
             host_log(
                 log_level::ERROR,
-                &format!("Rusty DDS encode failed for '{dest_str}' with status {st}."),
+                &format!(
+                    "Rusty DDS encode failed for '{}' with status {st}.",
+                    dest_path.display()
+                ),
             );
         }
 

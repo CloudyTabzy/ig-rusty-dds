@@ -1,4 +1,4 @@
-# Rusty DDS (`v1.0.0`) — ImageGlass 10 Native Codec Plugin
+# Rusty DDS (`v1.1.0`) — ImageGlass 10 Native Codec Plugin
 
 A pure-Rust native codec plugin (`ig_rusty_dds.dll`) that adds high-speed **.dds** decoding and **Save As** (`Ctrl+Shift+S`) encoding to **ImageGlass 10** using [`rusty_dds`](https://github.com/Remade-With-Rust/rusty_dds), featuring an ImageGlass-themed interactive export & live mipmap preview dialog.
 
@@ -7,9 +7,9 @@ A pure-Rust native codec plugin (`ig_rusty_dds.dll`) that adds high-speed **.dds
 Rusty DDS implements `IGCodecApi` static metadata and raster decoding (`priority = 200`):
 
 - **LDR & Uncompressed Formats:** Decodes legacy D3D9 (`DXT1`–`DXT5`, `ATI1`/`BC4U`, `ATI2`/`BC5U`, luminance, `BGRA8`/`RGBA8`) and DX10 formats (`BC1`–`BC5`, `BC7`, sRGB/linear variants) into `RGBA8`.
-- **HDR Formats:** Decodes `BC6H_UF16` / `BC6H_SF16` and floating-point DDS textures (`R16G16B16A16_FLOAT`, `R32G32B32A32_FLOAT`) directly to `RGBA_FLOAT16` with linear color space preservation.
-- **Cubemaps & Texture Arrays:** Exposes all faces and array slices as multi-frame images in ImageGlass.
-- **Premultiplied Alpha:** Automatically unpremultiplies DX10 `AlphaMode::PreMultiplied` textures for clean compositing.
+- **HDR Formats:** Decodes `BC6H_UF16` / `BC6H_SF16` and floating-point DDS textures (`R16G16B16A16_FLOAT`, `R32G32B32A32_FLOAT`, plus signed-normalized `SNORM` linear textures) directly to `RGBA_FLOAT16` or `RGBA8` with accurate color-space metadata.
+- **Cubemaps & Texture Arrays:** Exposes all faces and array slices as multi-frame images in ImageGlass (rejects unsupported 3D volume depth cleanly).
+- **Premultiplied Alpha & Legacy D3D9 Color Space:** Automatically unpremultiplies DX10 `AlphaMode::PreMultiplied` and legacy D3D9 `DXT2`/`DXT4` textures, enforces `AlphaMode::Opaque`, and preserves accurate linear/unspecified metadata for legacy D3D9 FourCC files.
 
 ## Interactive Export Dialog
 
@@ -50,7 +50,13 @@ show_dialog = true  # true | false (hold Shift while saving to override once)
 ## Known Limitations
 
 - **Canceling Save in ImageGlass 10:** Clicking **Cancel** (or pressing `Esc`) returns `IGStatus::Canceled` cleanly without creating or modifying the target `.dds` file. However, `ImageGlass.exe` (`10.1.0.1128`) currently treats any `Canceled` status returned by a save codec as an error (`"Could not save image — IGE: 'Rusty DDS' could not write the image. codec returned Canceled"`) because ImageGlass's own internal `CancellationToken` was not signaled, and there is no host API for a plugin to cancel the save silently.
-- **DXT1 (BC1) 1-bit Alpha:** `rusty_dds 0.11.6` encodes BC1 in 4-color opaque mode, so `DXT1` exports opaque RGB; select `DXT3`, `DXT5`, `BC7`, `BGRA8`, or `RGBA8` when preserving alpha.
+- **DXT1 (BC1) 1-bit Alpha:** `rusty_dds 0.11.6` encodes BC1 in 4-color opaque mode, so `DXT1` exports opaque RGB (with transparent white pixels normalized cleanly so they do not turn into black punch-through blocks); select `DXT3`, `DXT5`, `BC7`, `BGRA8`, or `RGBA8` when preserving alpha.
+
+## Changelog (`v1.1.0`)
+
+- **Fixed Dropdown Option Selection:** Clicking items inside the **Texture Format**, **Header Container**, **Mipmaps**, **Encoder Quality**, and **Alpha Mode** popup menus now reliably updates selection without deactivating or prematurely dismissing the popup (`MA_NOACTIVATE`, proper capture release order, and double-click/focus hardening).
+- **Hardened Win32 UI & Theme Parsing:** Eliminated `WndProc` aliasing/re-entrancy hazards via `RefCell` + `catch_unwind` + RAII cleanup guards, added Per-Monitor DPI v2 & multi-monitor saved-bounds clamping, and replaced substring theme matching with token-aware JSON parsing and proper CSS hex alpha compositing.
+- **Hardened FFI, Decoder, Encoder & Config:** Added ABI pointer/alignment/size validation, safe `IGPixelBuffer` context registry (preventing double-free or forged frees), OOM/dimension bounds checks, atomic temp-file writes (`dds_encoder.ini` and `.dds` output), and UTF-8/UTF-16 BOM INI decoding.
 
 ## Build & Test
 

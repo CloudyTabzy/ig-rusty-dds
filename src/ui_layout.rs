@@ -112,14 +112,17 @@ pub fn scale_dip(val: i32, dpi: u32) -> i32 {
 impl DialogLayout {
     pub fn compute(width: i32, height: i32, dpi: u32) -> Self {
         let s = |v: i32| scale_dip(v, dpi);
-        let width = width.max(s(740));
-        let height = height.max(s(540));
+        // Allow compact shrinking cleanly down to a safe floor on small/high-DPI monitors so
+        // the footer bar (Save / Cancel) never overflows offscreen.
+        let width = width.max(s(580));
+        let height = height.max(s(420));
 
         let footer_h = s(56);
         let content_h = (height - footer_h).max(s(320));
         let footer = Rect::new(0, content_h, width, height - content_h);
 
-        let left_w = s(324).min((width * 39) / 100).max(s(268));
+        let min_left = if width < s(740) { s(220) } else { s(268) };
+        let left_w = s(324).min((width * 39) / 100).max(min_left);
         let left_pane = Rect::new(0, 0, left_w, content_h);
         let right_pane = Rect::new(left_w, 0, (width - left_w).max(0), content_h);
 
@@ -172,7 +175,7 @@ impl DialogLayout {
         let srgb_check = Rect::new(srgb_x, y, srgb_w, box_h);
         y += s(38);
 
-        let summary_h = (content_h - s(14) - y).max(s(90));
+        let summary_h = (content_h - s(14) - y).max(s(48));
         let summary_card = Rect::new(lx, y, lw, summary_h);
 
         // Right live mipmap preview pane
@@ -197,7 +200,7 @@ impl DialogLayout {
         let step_w = s(26);
         let l_gap = s(4);
         let prev_mip_btn = Rect::new(rx, bar_y, step_w, bar_h);
-        let avail_mip_label = (alpha_view_btn.x - s(10) - rx - 2 * step_w - 2 * l_gap).max(s(72));
+        let avail_mip_label = (alpha_view_btn.x - s(10) - rx - 2 * step_w - 2 * l_gap).max(s(44));
         let mip_label_w = s(134).min(avail_mip_label);
         let mip_label = Rect::new(rx + step_w + l_gap, bar_y, mip_label_w, bar_h);
         let next_mip_btn = Rect::new(mip_label.x + mip_label.w + l_gap, bar_y, step_w, bar_h);
@@ -983,13 +986,18 @@ impl<'a> CanvasTarget<'a> {
     }
 
     pub fn fill_rect(&mut self, rect: Rect, color: RgbColor) {
-        if rect.w <= 0 || rect.h <= 0 {
+        if rect.w <= 0 || rect.h <= 0 || self.width == 0 || self.height == 0 {
             return;
         }
-        let x0 = rect.x.max(0) as usize;
-        let y0 = rect.y.max(0) as usize;
-        let x1 = (rect.x + rect.w).min(self.width as i32).max(0) as usize;
-        let y1 = (rect.y + rect.h).min(self.height as i32).max(0) as usize;
+        let max_w = self.width.min(i32::MAX as usize) as i32;
+        let max_h = self.height.min(i32::MAX as usize) as i32;
+        let x0 = rect.x.clamp(0, max_w) as usize;
+        let y0 = rect.y.clamp(0, max_h) as usize;
+        let x1 = rect.x.saturating_add(rect.w).clamp(0, max_w) as usize;
+        let y1 = rect.y.saturating_add(rect.h).clamp(0, max_h) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let val = color.to_bgra_u32();
         for y in y0..y1 {
             let row = y * self.width;
@@ -998,14 +1006,19 @@ impl<'a> CanvasTarget<'a> {
     }
 
     pub fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: RgbColor) {
-        if rect.w <= 0 || rect.h <= 0 {
+        if rect.w <= 0 || rect.h <= 0 || self.width == 0 || self.height == 0 {
             return;
         }
+        let max_w = self.width.min(i32::MAX as usize) as i32;
+        let max_h = self.height.min(i32::MAX as usize) as i32;
         let rad = radius.min(rect.w as f32 * 0.5).min(rect.h as f32 * 0.5).max(0.0);
-        let x0 = rect.x.max(0);
-        let y0 = rect.y.max(0);
-        let x1 = (rect.x + rect.w).min(self.width as i32);
-        let y1 = (rect.y + rect.h).min(self.height as i32);
+        let x0 = rect.x.clamp(0, max_w);
+        let y0 = rect.y.clamp(0, max_h);
+        let x1 = rect.x.saturating_add(rect.w).clamp(0, max_w);
+        let y1 = rect.y.saturating_add(rect.h).clamp(0, max_h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let cx = rect.x as f32 + rect.w as f32 * 0.5;
         let cy = rect.y as f32 + rect.h as f32 * 0.5;
         let hw = rect.w as f32 * 0.5 - rad;
@@ -1031,14 +1044,19 @@ impl<'a> CanvasTarget<'a> {
         thickness: f32,
         color: RgbColor,
     ) {
-        if rect.w <= 0 || rect.h <= 0 {
+        if rect.w <= 0 || rect.h <= 0 || self.width == 0 || self.height == 0 {
             return;
         }
+        let max_w = self.width.min(i32::MAX as usize) as i32;
+        let max_h = self.height.min(i32::MAX as usize) as i32;
         let rad = radius.min(rect.w as f32 * 0.5).min(rect.h as f32 * 0.5).max(0.0);
-        let x0 = rect.x.max(0);
-        let y0 = rect.y.max(0);
-        let x1 = (rect.x + rect.w).min(self.width as i32);
-        let y1 = (rect.y + rect.h).min(self.height as i32);
+        let x0 = rect.x.clamp(0, max_w);
+        let y0 = rect.y.clamp(0, max_h);
+        let x1 = rect.x.saturating_add(rect.w).clamp(0, max_w);
+        let y1 = rect.y.saturating_add(rect.h).clamp(0, max_h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let cx = rect.x as f32 + rect.w as f32 * 0.5;
         let cy = rect.y as f32 + rect.h as f32 * 0.5;
         let hw = rect.w as f32 * 0.5 - rad;

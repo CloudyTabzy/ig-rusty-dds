@@ -46,8 +46,10 @@ pub fn show_export_dialog(input: &DialogInput<'_>) -> DialogOutcome {
 
 #[cfg(windows)]
 mod win32_ui {
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::c_void;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
@@ -63,12 +65,12 @@ mod win32_ui {
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW,
         DeleteDC, DeleteObject, DrawTextW, EndPaint, GetMonitorInfoW, InvalidateRect,
-        MonitorFromWindow, ScreenToClient, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-        DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-        DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
-        HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_TT_PRECIS, PAINTSTRUCT, SRCCOPY,
-        TRANSPARENT,
+        MonitorFromRect, MonitorFromWindow, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC,
+        HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_TT_PRECIS, PAINTSTRUCT,
+        SRCCOPY, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -80,32 +82,32 @@ mod win32_ui {
         DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        EnableWindow, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, TrackMouseEvent,
-        TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
-        VK_SPACE, VK_TAB, VK_UP,
+        EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus,
+        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
+        VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
         GetClientRect, GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-        LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
-        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-        TranslateMessage, UnregisterClassW, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT,
-        GWLP_USERDATA, GW_OWNER, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MINMAXINFO,
-        MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-        SYSTEM_PARAMETERS_INFO_ACTION, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-        WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
-        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-        WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        IsZoomed, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        SystemParametersInfoW, TranslateMessage, UnregisterClassW, CREATESTRUCTW, CS_DBLCLKS,
+        CW_USEDEFAULT, GWLP_USERDATA, GW_OWNER, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND,
+        IDC_SIZEALL, MINMAXINFO, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+        SW_SHOW, SYSTEM_PARAMETERS_INFO_ACTION, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
+        WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+        WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+        WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
 
     use super::{DialogInput, DialogOutcome};
     use crate::abi::{status, IGStatus};
     use crate::config::{
         AlphaModeSetting, ColorSpaceSetting, ContainerSetting, DialogBounds, EncoderConfig,
-        FormatSetting,
+        FormatSetting, MipmapSetting,
     };
     use crate::dds_encode::{
         compute_mip0_psnr_db, decode_mip_rgba8, encode_rgba_with_plan, resolve_encode_plan,
@@ -154,10 +156,21 @@ mod win32_ui {
 
     const WM_MOVE_CONST: u32 = 0x0003;
     const WM_MOUSEACTIVATE_CONST: u32 = 0x0021;
+    const WM_NCLBUTTONDOWN_CONST: u32 = 0x00A1;
+    const WM_NCRBUTTONDOWN_CONST: u32 = 0x00A4;
+    const WM_RBUTTONDOWN_CONST: u32 = 0x0204;
+    const WM_ENTERMENULOOP_CONST: u32 = 0x0211;
     const WM_MOUSELEAVE_CONST: u32 = 0x02A3;
     const WM_APP_ENCODE_DONE: u32 = 0x8001;
     const MA_NOACTIVATE_CONST: LRESULT = 3;
     const TIMER_CANCEL_POLL: usize = 1;
+    const MAIN_WINDOW_STYLE: u32 = WS_OVERLAPPED
+        | WS_CAPTION
+        | WS_SYSMENU
+        | WS_THICKFRAME
+        | WS_MINIMIZEBOX
+        | WS_MAXIMIZEBOX
+        | WS_CLIPCHILDREN;
 
     static CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -214,6 +227,9 @@ mod win32_ui {
                 return true;
             }
             self.release_bitmap();
+            if self.mem_dc.is_null() {
+                return false;
+            }
 
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -236,7 +252,12 @@ mod win32_ui {
             let bmp = unsafe {
                 CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
             };
-            if bmp.is_null() || bits.is_null() || self.mem_dc.is_null() {
+            if bmp.is_null() || bits.is_null() {
+                if !bmp.is_null() {
+                    unsafe {
+                        DeleteObject(bmp);
+                    }
+                }
                 return false;
             }
             let old = unsafe { SelectObject(self.mem_dc, bmp) };
@@ -408,12 +429,42 @@ mod win32_ui {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum DeferredPopupAction {
+        Hide(HWND),
+        Show {
+            hwnd: HWND,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+        },
+    }
+
+    impl DeferredPopupAction {
+        unsafe fn execute(self) {
+            match self {
+                Self::Hide(hwnd) => {
+                    if !hwnd.is_null() {
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+                Self::Show { hwnd, x, y, w, h } => {
+                    if !hwnd.is_null() {
+                        SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    }
+                }
+            }
+        }
+    }
+
     struct PopupMenuState {
         hwnd: HWND,
         dib: DibSurface,
         open_kind: Option<PopupKind>,
         hover_index: Option<usize>,
-        items: Vec<(&'static str, bool)>, // (label, selected)
+        items: Vec<(String, bool)>,
+        mip_values: Vec<MipmapSetting>,
     }
 
     struct EncodedPreview {
@@ -464,6 +515,8 @@ mod win32_ui {
         captured_bounds: Option<DialogBounds>,
         pending_save: bool,
         hwnd_destroyed: bool,
+        container_explicit: bool,
+        pending_popup_op: Option<DeferredPopupAction>,
         outcome: Option<DialogOutcome>,
         subtitle_text: String,
     }
@@ -478,24 +531,32 @@ mod win32_ui {
                 ControlId::ContainerDropdown => self.state.is_container_enabled(),
                 ControlId::AlphaDropdown => self.state.is_alpha_enabled(),
                 ControlId::SrgbCheck => self.state.is_srgb_enabled(),
+                ControlId::PrevMipBtn => self.state.selected_mip > 0,
+                ControlId::NextMipBtn => self.state.selected_mip + 1 < self.plan.mipmap_levels,
                 ControlId::SaveBtn => self.save_enabled(),
                 _ => true,
             }
         }
 
         fn hit_test_ctrl(&self, x: i32, y: i32) -> Option<ControlId> {
-            self.layout.hit_test_state(
-                x,
-                y,
-                self.state.is_container_enabled(),
-                self.state.is_alpha_enabled(),
-                self.state.is_srgb_enabled(),
-                self.save_enabled(),
-            )
+            self.layout
+                .hit_test_state(
+                    x,
+                    y,
+                    self.state.is_container_enabled(),
+                    self.state.is_alpha_enabled(),
+                    self.state.is_srgb_enabled(),
+                    self.save_enabled(),
+                )
+                .filter(|id| self.is_control_enabled(*id))
         }
 
         fn clamp_current_pan(&mut self) {
-            let (mw, mh) = mip_dims(self.input.width, self.input.height, self.state.selected_mip);
+            let (mw, mh) = if self.state.show_original {
+                (self.input.width, self.input.height)
+            } else {
+                mip_dims(self.input.width, self.input.height, self.state.selected_mip)
+            };
             let inner = self.layout.preview_canvas.inset(1, 1);
             self.state.pan = clamp_preview_pan(
                 inner.w,
@@ -509,12 +570,15 @@ mod win32_ui {
         }
 
         fn cycle_focus(&mut self, reverse: bool) {
-            let order = DialogLayout::tab_order(
+            let order: Vec<ControlId> = DialogLayout::tab_order(
                 self.state.is_container_enabled(),
                 self.state.is_alpha_enabled(),
                 self.state.is_srgb_enabled(),
                 self.save_enabled(),
-            );
+            )
+            .into_iter()
+            .filter(|id| self.is_control_enabled(*id))
+            .collect();
             if order.is_empty() {
                 self.focused = None;
                 return;
@@ -648,16 +712,18 @@ mod win32_ui {
             if self.popup.open_kind.is_some() {
                 self.popup.open_kind = None;
                 self.popup.hover_index = None;
+                self.tracking_popup_leave = false;
                 if !self.popup.hwnd.is_null() {
-                    unsafe {
-                        ShowWindow(self.popup.hwnd, SW_HIDE);
-                    }
+                    self.pending_popup_op = Some(DeferredPopupAction::Hide(self.popup.hwnd));
                 }
                 self.invalidate_main();
             }
         }
 
-        fn build_popup_items(&self, kind: PopupKind) -> (Vec<(&'static str, bool)>, usize) {
+        fn build_popup_items(
+            &self,
+            kind: PopupKind,
+        ) -> (Vec<(String, bool)>, Vec<MipmapSetting>, usize) {
             match kind {
                 PopupKind::Format => {
                     let opts = format_options();
@@ -667,28 +733,37 @@ mod win32_ui {
                         .unwrap_or(0);
                     let list = opts
                         .iter()
-                        .map(|(v, lbl)| (*lbl, *v == self.state.format))
+                        .map(|(v, lbl)| ((*lbl).to_string(), *v == self.state.format))
                         .collect();
-                    (list, sel)
+                    (list, Vec::new(), sel)
                 }
                 PopupKind::Container => {
                     let opts = container_options();
                     let cur = self.state.effective_container();
                     let sel = opts.iter().position(|(v, _)| *v == cur).unwrap_or(0);
-                    let list = opts.iter().map(|(v, lbl)| (*lbl, *v == cur)).collect();
-                    (list, sel)
-                }
-                PopupKind::Mipmaps => {
-                    let opts = mipmap_options();
-                    let sel = opts
-                        .iter()
-                        .position(|(v, _)| *v == self.state.mipmaps)
-                        .unwrap_or(0);
                     let list = opts
                         .iter()
-                        .map(|(v, lbl)| (*lbl, *v == self.state.mipmaps))
+                        .map(|(v, lbl)| ((*lbl).to_string(), *v == cur))
                         .collect();
-                    (list, sel)
+                    (list, Vec::new(), sel)
+                }
+                PopupKind::Mipmaps => {
+                    let mut values: Vec<MipmapSetting> =
+                        mipmap_options().iter().map(|(v, _)| *v).collect();
+                    if matches!(self.state.mipmaps, MipmapSetting::Max(_))
+                        && !values.contains(&self.state.mipmaps)
+                    {
+                        values.insert(1, self.state.mipmaps);
+                    }
+                    let sel = values
+                        .iter()
+                        .position(|v| *v == self.state.mipmaps)
+                        .unwrap_or(0);
+                    let list = values
+                        .iter()
+                        .map(|v| (mipmap_label(*v), *v == self.state.mipmaps))
+                        .collect();
+                    (list, values, sel)
                 }
                 PopupKind::Quality => {
                     let opts = quality_options();
@@ -698,9 +773,9 @@ mod win32_ui {
                         .unwrap_or(0);
                     let list = opts
                         .iter()
-                        .map(|(v, lbl)| (*lbl, *v == self.state.quality))
+                        .map(|(v, lbl)| ((*lbl).to_string(), *v == self.state.quality))
                         .collect();
-                    (list, sel)
+                    (list, Vec::new(), sel)
                 }
                 PopupKind::Alpha => {
                     let opts = alpha_options();
@@ -710,9 +785,9 @@ mod win32_ui {
                         .unwrap_or(0);
                     let list = opts
                         .iter()
-                        .map(|(v, lbl)| (*lbl, *v == self.state.alpha_mode))
+                        .map(|(v, lbl)| ((*lbl).to_string(), *v == self.state.alpha_mode))
                         .collect();
-                    (list, sel)
+                    (list, Vec::new(), sel)
                 }
             }
         }
@@ -730,11 +805,9 @@ mod win32_ui {
             }
 
             let anchor = self.layout.rect_for(kind.to_control());
-            let (items, sel_idx) = self.build_popup_items(kind);
+            let (items, mip_values, sel_idx) = self.build_popup_items(kind);
             let row_h = scale_dip(32, self.dpi);
             let pad = scale_dip(4, self.dpi);
-            let popup_w = anchor.w.max(scale_dip(220, self.dpi));
-            let popup_h = (items.len() as i32) * row_h + 2 * pad;
 
             let mut top_left = POINT {
                 x: anchor.x,
@@ -750,31 +823,32 @@ mod win32_ui {
             }
 
             let work = work_area_for(self.main_hwnd);
+            let avail_w = (work.right - work.left - 8).max(80);
+            let popup_w = anchor.w.max(scale_dip(220, self.dpi)).min(avail_w);
+            let popup_h = (items.len() as i32) * row_h + 2 * pad;
             let gap = scale_dip(4, self.dpi);
-            let px = top_left
-                .x
-                .clamp(work.left + 4, (work.right - popup_w - 4).max(work.left));
+
+            let max_px = (work.right - popup_w - 4).max(work.left + 4);
+            let px = top_left.x.clamp(work.left + 4, max_px);
+            let max_py = (work.bottom - popup_h - 4).max(work.top + 4);
             let py = if bot_left.y + gap + popup_h <= work.bottom - 4 {
                 bot_left.y + gap
             } else {
-                (top_left.y - gap - popup_h).max(work.top + 4)
+                (top_left.y - gap - popup_h).clamp(work.top + 4, max_py)
             };
 
             self.popup.items = items;
+            self.popup.mip_values = mip_values;
             self.popup.open_kind = Some(kind);
             self.popup.hover_index = Some(sel_idx);
-
-            unsafe {
-                SetWindowPos(
-                    self.popup.hwnd,
-                    HWND_TOP,
-                    px,
-                    py,
-                    popup_w,
-                    popup_h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
+            self.tracking_popup_leave = false;
+            self.pending_popup_op = Some(DeferredPopupAction::Show {
+                hwnd: self.popup.hwnd,
+                x: px,
+                y: py,
+                w: popup_w,
+                h: popup_h,
+            });
             self.invalidate_popup();
             self.invalidate_main();
         }
@@ -795,7 +869,8 @@ mod win32_ui {
                                 FormatSetting::Bc4 | FormatSetting::Bc5 | FormatSetting::Bc7
                             ) {
                                 self.state.container = ContainerSetting::Dx10;
-                            } else if self.state.container == ContainerSetting::Dx10
+                            } else if !self.container_explicit
+                                && self.state.container == ContainerSetting::Dx10
                                 && matches!(
                                     self.input.source_meta,
                                     Some(meta) if meta.container == crate::dds_encode::ContainerKind::D3d9
@@ -811,22 +886,33 @@ mod win32_ui {
                             {
                                 self.state.alpha_mode = AlphaModeSetting::Straight;
                             }
+                            if self.state.alpha_mode == AlphaModeSetting::Premultiplied
+                                && self.state.effective_container() == ContainerSetting::D3d9
+                            {
+                                self.state.alpha_mode = AlphaModeSetting::Straight;
+                            }
                             changed = true;
                         }
                     }
                 }
                 PopupKind::Container => {
                     if let Some((val, _)) = container_options().get(index) {
+                        self.container_explicit = true;
                         if self.state.container != *val {
                             self.state.container = *val;
+                            if *val == ContainerSetting::D3d9
+                                && self.state.alpha_mode == AlphaModeSetting::Premultiplied
+                            {
+                                self.state.alpha_mode = AlphaModeSetting::Straight;
+                            }
                             changed = true;
                         }
                     }
                 }
                 PopupKind::Mipmaps => {
-                    if let Some((val, _)) = mipmap_options().get(index) {
-                        if self.state.mipmaps != *val {
-                            self.state.mipmaps = *val;
+                    if let Some(val) = self.popup.mip_values.get(index).copied() {
+                        if self.state.mipmaps != val {
+                            self.state.mipmaps = val;
                             changed = true;
                         }
                     }
@@ -843,6 +929,11 @@ mod win32_ui {
                     if let Some((val, _)) = alpha_options().get(index) {
                         if self.state.alpha_mode != *val {
                             self.state.alpha_mode = *val;
+                            if *val == AlphaModeSetting::Premultiplied
+                                && self.state.effective_container() == ContainerSetting::D3d9
+                            {
+                                self.state.container = ContainerSetting::Dx10;
+                            }
                             changed = true;
                         }
                     }
@@ -875,6 +966,7 @@ mod win32_ui {
             );
             self.state.zoom = keep_zoom;
             self.state.remember_and_skip = keep_rem;
+            self.container_explicit = false;
             self.pending_save = false;
             self.trigger_encode();
         }
@@ -932,6 +1024,7 @@ mod win32_ui {
                 ControlId::CompareOrigBtn => {
                     self.close_popup();
                     self.state.show_original = !self.state.show_original;
+                    self.clamp_current_pan();
                     self.invalidate_main();
                 }
                 ControlId::CheckerboardBtn => {
@@ -1647,8 +1740,18 @@ mod win32_ui {
         }
     }
 
-    fn work_area_for(hwnd: HWND) -> RECT {
-        let mut mi = MONITORINFO {
+    fn work_area_for_rect(mut rc: RECT) -> RECT {
+        let mut mi = default_monitor_info();
+        let hmon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+        if !hmon.is_null() && unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+            return mi.rcWork;
+        }
+        let _ = &mut rc;
+        fallback_system_work_area(mi.rcWork)
+    }
+
+    fn default_monitor_info() -> MONITORINFO {
+        MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             rcMonitor: RECT {
                 left: 0,
@@ -1663,14 +1766,10 @@ mod win32_ui {
                 bottom: 1040,
             },
             dwFlags: 0,
-        };
-        if !hwnd.is_null() {
-            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-            if !hmon.is_null() && unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
-                return mi.rcWork;
-            }
         }
-        let mut work = mi.rcWork;
+    }
+
+    fn fallback_system_work_area(mut work: RECT) -> RECT {
         unsafe {
             SystemParametersInfoW(
                 SPI_GETWORKAREA as SYSTEM_PARAMETERS_INFO_ACTION,
@@ -1682,6 +1781,36 @@ mod win32_ui {
         work
     }
 
+    fn work_area_for(hwnd: HWND) -> RECT {
+        let mut mi = default_monitor_info();
+        if !hwnd.is_null() {
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if !hmon.is_null() && unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                return mi.rcWork;
+            }
+        }
+        fallback_system_work_area(mi.rcWork)
+    }
+
+    fn min_track_size_for(hwnd: HWND, dpi: u32) -> (i32, i32) {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: scale_dip(740, dpi),
+            bottom: scale_dip(540, dpi),
+        };
+        unsafe {
+            AdjustWindowRectExForDpi(&mut rc, MAIN_WINDOW_STYLE, 0, 0, dpi.max(96));
+        }
+        let work = work_area_for(hwnd);
+        let max_w = (work.right - work.left).max(200);
+        let max_h = (work.bottom - work.top).max(200);
+        (
+            (rc.right - rc.left).min(max_w),
+            (rc.bottom - rc.top).min(max_h),
+        )
+    }
+
     struct EnumOwnerData {
         pid: u32,
         best_hwnd: HWND,
@@ -1689,33 +1818,36 @@ mod win32_ui {
     }
 
     unsafe extern "system" fn enum_owner_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let data = &mut *(lparam as *mut EnumOwnerData);
-        let mut win_pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut win_pid);
-        if win_pid != data.pid || IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-        if !GetWindow(hwnd, GW_OWNER).is_null() || GetWindowTextLengthW(hwnd) == 0 {
-            return 1;
-        }
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        if GetWindowRect(hwnd, &mut rc) != 0 {
-            let rw = rc.right - rc.left;
-            let rh = rc.bottom - rc.top;
-            if rw >= 120 && rh >= 120 {
-                let area = rw as i64 * rh as i64;
-                if area > data.best_area {
-                    data.best_area = area;
-                    data.best_hwnd = hwnd;
+        catch_unwind(AssertUnwindSafe(|| {
+            let data = &mut *(lparam as *mut EnumOwnerData);
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid != data.pid || IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            if !GetWindow(hwnd, GW_OWNER).is_null() || GetWindowTextLengthW(hwnd) == 0 {
+                return 1;
+            }
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rc) != 0 {
+                let rw = rc.right - rc.left;
+                let rh = rc.bottom - rc.top;
+                if rw >= 120 && rh >= 120 {
+                    let area = rw as i64 * rh as i64;
+                    if area > data.best_area {
+                        data.best_area = area;
+                        data.best_hwnd = hwnd;
+                    }
                 }
             }
-        }
-        1
+            1
+        }))
+        .unwrap_or(1)
     }
 
     fn find_host_owner_hwnd() -> HWND {
@@ -1750,353 +1882,478 @@ mod win32_ui {
         }
     }
 
+    unsafe fn controller_cell_for<'a>(hwnd: HWND) -> Option<&'a RefCell<DialogController<'static>>> {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<DialogController<'static>>;
+        ptr.as_ref()
+    }
+
+    unsafe fn flush_popup_op(cell: &RefCell<DialogController<'static>>) {
+        let op = cell
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut c| c.pending_popup_op.take());
+        if let Some(action) = op {
+            action.execute();
+        }
+    }
+
+    fn key_down(vk: u16) -> bool {
+        (unsafe { GetKeyState(vk as i32) } as u16 & 0x8000) != 0
+    }
+
     unsafe extern "system" fn main_wnd_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_NCCREATE {
-            let cs = &*(lparam as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
+        catch_unwind(AssertUnwindSafe(|| {
+            if msg == WM_NCCREATE {
+                let cs = &*(lparam as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
 
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogController<'static>;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let ctrl = &mut *ptr;
+            let Some(cell) = controller_cell_for(hwnd) else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
 
-        match msg {
-            0x0021 => {
-                eprintln!("[popup] WM_MOUSEACTIVATE -> DefWindowProc");
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_NCDESTROY => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_ERASEBKGND => 1,
-            WM_GETMINMAXINFO => {
-                let mmi = &mut *(lparam as *mut MINMAXINFO);
-                mmi.ptMinTrackSize.x = scale_dip(740, ctrl.dpi);
-                mmi.ptMinTrackSize.y = scale_dip(540, ctrl.dpi);
-                0
-            }
-            WM_MOVE_CONST => {
-                ctrl.close_popup();
-                0
-            }
-            WM_SIZE => {
-                let w = (lparam & 0xFFFF) as i32;
-                let h = ((lparam >> 16) & 0xFFFF) as i32;
-                if w > 0 && h > 0 {
-                    ctrl.close_popup();
-                    ctrl.layout = DialogLayout::compute(w, h, ctrl.dpi);
-                    ctrl.clamp_current_pan();
-                    InvalidateRect(hwnd, null(), 0);
+            match msg {
+                WM_NCDESTROY => {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                0
-            }
-            WM_DPICHANGED => {
-                let new_dpi = (wparam & 0xFFFF) as u32;
-                if new_dpi >= 96 {
-                    ctrl.dpi = new_dpi;
-                    ctrl.fonts.ensure_dpi(new_dpi);
-                    let suggested = &*(lparam as *const RECT);
-                    ctrl.close_popup();
-                    SetWindowPos(
-                        hwnd,
-                        null_mut(),
-                        suggested.left,
-                        suggested.top,
-                        suggested.right - suggested.left,
-                        suggested.bottom - suggested.top,
-                        SWP_NOACTIVATE,
-                    );
-                    let mut cr = RECT {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    GetClientRect(hwnd, &mut cr);
-                    ctrl.layout = DialogLayout::compute(cr.right, cr.bottom, ctrl.dpi);
-                    ctrl.clamp_current_pan();
-                    InvalidateRect(hwnd, null(), 0);
+                WM_ERASEBKGND => 1,
+                WM_GETMINMAXINFO => {
+                    let dpi = cell
+                        .try_borrow()
+                        .map(|c| c.dpi)
+                        .unwrap_or(96);
+                    let (mw, mh) = min_track_size_for(hwnd, dpi);
+                    let mmi = &mut *(lparam as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize.x = mw;
+                    mmi.ptMinTrackSize.y = mh;
+                    0
                 }
-                0
-            }
-            WM_PAINT => {
-                ctrl.render_main();
-                let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                if !hdc.is_null() && !ctrl.main_dib.mem_dc.is_null() {
-                    BitBlt(
-                        hdc,
-                        0,
-                        0,
-                        ctrl.layout.width,
-                        ctrl.layout.height,
-                        ctrl.main_dib.mem_dc,
-                        0,
-                        0,
-                        SRCCOPY,
-                    );
-                }
-                EndPaint(hwnd, &ps);
-                0
-            }
-            WM_SETCURSOR => {
-                if (lparam & 0xFFFF) as u32 == HTCLIENT {
-                    let mut pt = POINT { x: 0, y: 0 };
-                    if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
-                        let hit = ctrl.hit_test_ctrl(pt.x, pt.y);
-                        let cursor = if hit.is_some() {
-                            IDC_HAND
-                        } else if ctrl.layout.preview_canvas.contains(pt.x, pt.y)
-                            && ctrl.state.zoom != PreviewZoom::Fit
-                        {
-                            IDC_SIZEALL
-                        } else {
-                            IDC_ARROW
-                        };
-                        SetCursor(LoadCursorW(null_mut(), cursor));
-                        return 1;
+                WM_MOVE_CONST => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.close_popup();
                     }
+                    flush_popup_op(cell);
+                    0
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_MOUSEMOVE => {
-                track_leave(hwnd, &mut ctrl.tracking_main_leave);
-                let (x, y) = signed_xy(lparam);
-                if ctrl.dragging_pan {
-                    let dx = x - ctrl.drag_last.0;
-                    let dy = y - ctrl.drag_last.1;
-                    ctrl.drag_last = (x, y);
-                    ctrl.state.pan.0 = ctrl.state.pan.0.saturating_add(dx);
-                    ctrl.state.pan.1 = ctrl.state.pan.1.saturating_add(dy);
-                    ctrl.clamp_current_pan();
-                    InvalidateRect(hwnd, null(), 0);
-                    return 0;
+                WM_NCLBUTTONDOWN_CONST
+                | WM_NCRBUTTONDOWN_CONST
+                | WM_RBUTTONDOWN_CONST
+                | WM_ENTERMENULOOP_CONST => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.close_popup();
+                    }
+                    flush_popup_op(cell);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                let next_hover = ctrl.hit_test_ctrl(x, y);
-                if next_hover != ctrl.hovered {
-                    ctrl.hovered = next_hover;
-                    InvalidateRect(hwnd, null(), 0);
+                WM_SIZE => {
+                    let w = (lparam & 0xFFFF) as i32;
+                    let h = ((lparam >> 16) & 0xFFFF) as i32;
+                    if w > 0 && h > 0 {
+                        if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                            ctrl.close_popup();
+                            ctrl.layout = DialogLayout::compute(w, h, ctrl.dpi);
+                            ctrl.clamp_current_pan();
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                        flush_popup_op(cell);
+                    }
+                    0
                 }
-                0
-            }
-            WM_MOUSELEAVE_CONST => {
-                ctrl.tracking_main_leave = false;
-                if ctrl.hovered.is_some() {
-                    ctrl.hovered = None;
-                    InvalidateRect(hwnd, null(), 0);
+                WM_DPICHANGED => {
+                    let new_dpi = (wparam & 0xFFFF) as u32;
+                    if new_dpi >= 96 {
+                        if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                            ctrl.dpi = new_dpi;
+                            ctrl.fonts.ensure_dpi(new_dpi);
+                            ctrl.close_popup();
+                        }
+                        flush_popup_op(cell);
+                        let suggested = &*(lparam as *const RECT);
+                        SetWindowPos(
+                            hwnd,
+                            null_mut(),
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOACTIVATE,
+                        );
+                        let mut cr = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        GetClientRect(hwnd, &mut cr);
+                        if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                            ctrl.layout = DialogLayout::compute(cr.right, cr.bottom, ctrl.dpi);
+                            ctrl.clamp_current_pan();
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    0
                 }
-                0
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = signed_xy(lparam);
-                let hit = ctrl.hit_test_ctrl(x, y);
-                if let Some(id) = hit {
-                    ctrl.focused = Some(id);
-                    ctrl.pressed = Some(id);
-                    SetCapture(hwnd);
-                    InvalidateRect(hwnd, null(), 0);
-                } else {
-                    ctrl.close_popup();
-                    if ctrl.layout.preview_canvas.contains(x, y)
-                        && ctrl.state.zoom != PreviewZoom::Fit
-                    {
-                        ctrl.dragging_pan = true;
-                        ctrl.drag_last = (x, y);
+                WM_PAINT => {
+                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.render_main();
+                        if !hdc.is_null() && !ctrl.main_dib.mem_dc.is_null() {
+                            BitBlt(
+                                hdc,
+                                0,
+                                0,
+                                ctrl.layout.width,
+                                ctrl.layout.height,
+                                ctrl.main_dib.mem_dc,
+                                0,
+                                0,
+                                SRCCOPY,
+                            );
+                        }
+                    }
+                    EndPaint(hwnd, &ps);
+                    0
+                }
+                WM_SETCURSOR => {
+                    if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                        let mut pt = POINT { x: 0, y: 0 };
+                        if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                            let cursor = if let Ok(ctrl) = cell.try_borrow() {
+                                if ctrl.hit_test_ctrl(pt.x, pt.y).is_some() {
+                                    IDC_HAND
+                                } else if ctrl.layout.preview_canvas.contains(pt.x, pt.y)
+                                    && ctrl.state.zoom != PreviewZoom::Fit
+                                {
+                                    IDC_SIZEALL
+                                } else {
+                                    IDC_ARROW
+                                }
+                            } else {
+                                IDC_ARROW
+                            };
+                            SetCursor(LoadCursorW(null_mut(), cursor));
+                            return 1;
+                        }
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = signed_xy(lparam);
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        track_leave(hwnd, &mut ctrl.tracking_main_leave);
+                        if ctrl.dragging_pan {
+                            let dx = x - ctrl.drag_last.0;
+                            let dy = y - ctrl.drag_last.1;
+                            ctrl.drag_last = (x, y);
+                            ctrl.state.pan.0 = ctrl.state.pan.0.saturating_add(dx);
+                            ctrl.state.pan.1 = ctrl.state.pan.1.saturating_add(dy);
+                            ctrl.clamp_current_pan();
+                            InvalidateRect(hwnd, null(), 0);
+                            return 0;
+                        }
+                        let mut next_hover = ctrl.hit_test_ctrl(x, y);
+                        if ctrl.pressed.is_some() {
+                            next_hover = next_hover.filter(|id| Some(*id) == ctrl.pressed);
+                        }
+                        if next_hover != ctrl.hovered {
+                            ctrl.hovered = next_hover;
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    0
+                }
+                WM_MOUSELEAVE_CONST => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.tracking_main_leave = false;
+                        if ctrl.hovered.is_some() {
+                            ctrl.hovered = None;
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    0
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = signed_xy(lparam);
+                    let mut need_capture = false;
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        let hit = ctrl.hit_test_ctrl(x, y);
+                        if let Some(id) = hit {
+                            ctrl.focused = Some(id);
+                            ctrl.pressed = Some(id);
+                            need_capture = true;
+                            InvalidateRect(hwnd, null(), 0);
+                        } else {
+                            ctrl.close_popup();
+                            if ctrl.layout.preview_canvas.contains(x, y)
+                                && ctrl.state.zoom != PreviewZoom::Fit
+                            {
+                                ctrl.dragging_pan = true;
+                                ctrl.drag_last = (x, y);
+                                need_capture = true;
+                            }
+                        }
+                    }
+                    flush_popup_op(cell);
+                    if GetFocus() != hwnd {
+                        SetFocus(hwnd);
+                    }
+                    if need_capture {
                         SetCapture(hwnd);
                     }
+                    0
                 }
-                0
-            }
-            WM_LBUTTONDBLCLK => {
-                let (x, y) = signed_xy(lparam);
-                if ctrl.layout.preview_canvas.contains(x, y) {
-                    ctrl.close_popup();
-                    ctrl.state.zoom = if ctrl.state.zoom == PreviewZoom::Fit {
-                        PreviewZoom::Zoom1x
-                    } else {
-                        PreviewZoom::Fit
-                    };
-                    ctrl.state.pan = (0, 0);
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                0
-            }
-            WM_LBUTTONUP => {
-                let was_dragging = ctrl.dragging_pan;
-                ctrl.dragging_pan = false;
-                let was_pressed = ctrl.pressed.take();
-                ReleaseCapture();
-                let (x, y) = signed_xy(lparam);
-                if !was_dragging {
-                    let hit = ctrl.hit_test_ctrl(x, y);
-                    if let (Some(p_id), Some(h_id)) = (was_pressed, hit) {
-                        if p_id == h_id {
-                            ctrl.handle_control_click(p_id);
+                WM_LBUTTONDBLCLK => {
+                    let (x, y) = signed_xy(lparam);
+                    let mut need_capture = false;
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        // Treat double-clicks over controls as regular clicks so rapid clicks
+                        // (e.g. stepping mipmaps or toggling buttons) are never dropped.
+                        if let Some(id) = ctrl.hit_test_ctrl(x, y) {
+                            ctrl.focused = Some(id);
+                            ctrl.pressed = Some(id);
+                            need_capture = true;
+                            InvalidateRect(hwnd, null(), 0);
+                        } else if ctrl.layout.preview_canvas.contains(x, y) {
+                            ctrl.close_popup();
+                            ctrl.state.zoom = if ctrl.state.zoom == PreviewZoom::Fit {
+                                PreviewZoom::Zoom1x
+                            } else {
+                                PreviewZoom::Fit
+                            };
+                            ctrl.state.pan = (0, 0);
+                            InvalidateRect(hwnd, null(), 0);
                         }
                     }
-                }
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
-            WM_CAPTURECHANGED => {
-                let had_state = ctrl.pressed.take().is_some() || ctrl.dragging_pan;
-                ctrl.dragging_pan = false;
-                if had_state {
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                0
-            }
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam >> 16) & 0xFFFF) as i16;
-                let ctrl_down = (wparam & 0x0008) != 0;
-                let mut pt = POINT { x: 0, y: 0 };
-                if GetCursorPos(&mut pt) != 0
-                    && ScreenToClient(hwnd, &mut pt) != 0
-                    && ctrl.layout.preview_canvas.contains(pt.x, pt.y)
-                {
-                    if ctrl_down {
-                        ctrl.state.zoom = ctrl.state.zoom.step(i32::from(delta));
-                        ctrl.clamp_current_pan();
-                        InvalidateRect(hwnd, null(), 0);
-                    } else if delta < 0 {
-                        ctrl.step_mip(1);
-                    } else if delta > 0 {
-                        ctrl.step_mip(-1);
+                    flush_popup_op(cell);
+                    if GetFocus() != hwnd {
+                        SetFocus(hwnd);
                     }
+                    if need_capture {
+                        SetCapture(hwnd);
+                    }
+                    0
                 }
-                0
-            }
-            WM_KEYDOWN => {
-                let vk = (wparam & 0xFFFF) as u16;
-                if ctrl.popup.open_kind.is_some() {
-                    let count = ctrl.popup.items.len();
-                    match vk {
-                        VK_ESCAPE => ctrl.close_popup(),
-                        VK_UP if count > 0 => {
-                            let next = match ctrl.popup.hover_index {
-                                Some(i) if i > 0 => i - 1,
-                                _ => count - 1,
-                            };
-                            ctrl.popup.hover_index = Some(next);
-                            ctrl.invalidate_popup();
-                        }
-                        VK_DOWN if count > 0 => {
-                            let next = match ctrl.popup.hover_index {
-                                Some(i) => (i + 1) % count,
-                                None => 0,
-                            };
-                            ctrl.popup.hover_index = Some(next);
-                            ctrl.invalidate_popup();
-                        }
-                        VK_RETURN | VK_SPACE => {
-                            if let Some(i) = ctrl.popup.hover_index {
-                                ctrl.apply_popup_selection(i);
+                WM_LBUTTONUP => {
+                    let (x, y) = signed_xy(lparam);
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        let was_dragging = ctrl.dragging_pan;
+                        ctrl.dragging_pan = false;
+                        let was_pressed = ctrl.pressed.take();
+                        if !was_dragging {
+                            let hit = ctrl.hit_test_ctrl(x, y);
+                            if let (Some(p_id), Some(h_id)) = (was_pressed, hit) {
+                                if p_id == h_id {
+                                    ctrl.handle_control_click(p_id);
+                                }
                             }
                         }
-                        _ => {}
+                        InvalidateRect(hwnd, null(), 0);
                     }
-                    return 0;
+                    ReleaseCapture();
+                    flush_popup_op(cell);
+                    0
                 }
+                WM_CAPTURECHANGED => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        let had_state = ctrl.pressed.take().is_some() || ctrl.dragging_pan;
+                        ctrl.dragging_pan = false;
+                        if had_state {
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    0
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam >> 16) & 0xFFFF) as i16;
+                    let ctrl_down = (wparam & 0x0008) != 0;
+                    let mut pt = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                        if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                            if ctrl.layout.preview_canvas.contains(pt.x, pt.y) {
+                                if ctrl_down {
+                                    ctrl.state.zoom = ctrl.state.zoom.step(i32::from(delta));
+                                    ctrl.clamp_current_pan();
+                                    InvalidateRect(hwnd, null(), 0);
+                                } else if delta < 0 {
+                                    ctrl.step_mip(1);
+                                } else if delta > 0 {
+                                    ctrl.step_mip(-1);
+                                }
+                            }
+                        }
+                    }
+                    0
+                }
+                WM_KEYDOWN => {
+                    let vk = (wparam & 0xFFFF) as u16;
+                    let is_repeat = (lparam & (1 << 30)) != 0;
+                    let ctrl_down = key_down(VK_CONTROL);
+                    let alt_down = key_down(VK_MENU);
 
-                match vk {
-                    VK_ESCAPE => ctrl.finish(DialogOutcome::Canceled),
-                    VK_TAB => {
-                        let shift = (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
-                        ctrl.cycle_focus(shift);
-                        InvalidateRect(hwnd, null(), 0);
-                    }
-                    VK_SPACE => {
-                        if let Some(foc) = ctrl.focused {
-                            if ctrl.is_control_enabled(foc) {
-                                ctrl.handle_control_click(foc);
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        if ctrl.popup.open_kind.is_some() {
+                            let count = ctrl.popup.items.len();
+                            match vk {
+                                VK_ESCAPE if !is_repeat => ctrl.close_popup(),
+                                VK_UP if count > 0 => {
+                                    let next = match ctrl.popup.hover_index {
+                                        Some(i) if i > 0 => i - 1,
+                                        _ => count - 1,
+                                    };
+                                    ctrl.popup.hover_index = Some(next);
+                                    ctrl.invalidate_popup();
+                                }
+                                VK_DOWN if count > 0 => {
+                                    let next = match ctrl.popup.hover_index {
+                                        Some(i) => (i + 1) % count,
+                                        None => 0,
+                                    };
+                                    ctrl.popup.hover_index = Some(next);
+                                    ctrl.invalidate_popup();
+                                }
+                                VK_RETURN | VK_SPACE if !is_repeat && !ctrl_down && !alt_down => {
+                                    let pick = ctrl.popup.hover_index.or_else(|| {
+                                        ctrl.popup.items.iter().position(|(_, sel)| *sel)
+                                    });
+                                    if let Some(i) = pick {
+                                        ctrl.apply_popup_selection(i);
+                                    } else {
+                                        ctrl.close_popup();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if !ctrl_down && !alt_down {
+                            match vk {
+                                VK_ESCAPE if !is_repeat => ctrl.finish(DialogOutcome::Canceled),
+                                VK_TAB => {
+                                    let shift = key_down(VK_SHIFT);
+                                    ctrl.cycle_focus(shift);
+                                    InvalidateRect(hwnd, null(), 0);
+                                }
+                                VK_SPACE if !is_repeat => {
+                                    if let Some(foc) = ctrl.focused {
+                                        if ctrl.is_control_enabled(foc) {
+                                            ctrl.handle_control_click(foc);
+                                        }
+                                    }
+                                }
+                                VK_RETURN if !is_repeat => match ctrl.focused {
+                                    Some(ControlId::ResetAutoBtn | ControlId::CancelBtn) => {
+                                        if let Some(foc) = ctrl.focused {
+                                            ctrl.handle_control_click(foc);
+                                        }
+                                    }
+                                    _ => ctrl.try_complete_save(),
+                                },
+                                VK_LEFT => ctrl.step_mip(-1),
+                                VK_RIGHT => ctrl.step_mip(1),
+                                x if x == b'A' as u16 && !is_repeat => {
+                                    ctrl.handle_control_click(ControlId::AlphaViewBtn);
+                                }
+                                x if x == b'O' as u16 && !is_repeat => {
+                                    ctrl.handle_control_click(ControlId::CompareOrigBtn);
+                                }
+                                x if x == b'Z' as u16 && !is_repeat => {
+                                    ctrl.handle_control_click(ControlId::ZoomToggleBtn);
+                                }
+                                _ => {}
                             }
                         }
                     }
-                    VK_RETURN => match ctrl.focused {
-                        Some(ControlId::ResetAutoBtn | ControlId::CancelBtn) => {
-                            if let Some(foc) = ctrl.focused {
-                                ctrl.handle_control_click(foc);
+                    flush_popup_op(cell);
+                    0
+                }
+                WM_ACTIVATE => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        if (wparam & 0xFFFF) as u32 == WA_INACTIVE
+                            && lparam != ctrl.popup.hwnd as isize
+                        {
+                            ctrl.close_popup();
+                        }
+                    }
+                    flush_popup_op(cell);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_KILLFOCUS => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        if wparam != ctrl.popup.hwnd as usize {
+                            ctrl.close_popup();
+                        }
+                    }
+                    flush_popup_op(cell);
+                    0
+                }
+                WM_APP_ENCODE_DONE => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        let latest = ctrl.latest_outcome.lock().ok().and_then(|mut g| g.take());
+                        match latest {
+                            Some(WorkerOutcome::Ready(preview))
+                                if preview.generation == ctrl.active_gen =>
+                            {
+                                ctrl.last_error = None;
+                                ctrl.latest_psnr_db = preview.mip0.as_ref().and_then(|(rgba, _, _)| {
+                                    compute_mip0_psnr_db(ctrl.input.rgba, rgba)
+                                });
+                                ctrl.mip_cache.clear();
+                                ctrl.ready_preview = Some(*preview);
+                                if ctrl.pending_save {
+                                    ctrl.try_complete_save();
+                                } else {
+                                    ctrl.invalidate_main();
+                                }
+                            }
+                            Some(WorkerOutcome::Failed(gen, st)) if gen == ctrl.active_gen => {
+                                ctrl.pending_save = false;
+                                ctrl.last_error = Some(format!(
+                                    "Encode failed (code {st}). Choose another format or Reset."
+                                ));
+                                ctrl.invalidate_main();
+                            }
+                            _ => {}
+                        }
+                    }
+                    flush_popup_op(cell);
+                    0
+                }
+                WM_TIMER => {
+                    if wparam == TIMER_CANCEL_POLL {
+                        if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                            if (ctrl.input.is_canceled)() {
+                                ctrl.finish(DialogOutcome::Canceled);
                             }
                         }
-                        _ => ctrl.try_complete_save(),
-                    },
-                    VK_LEFT => ctrl.step_mip(-1),
-                    VK_RIGHT => ctrl.step_mip(1),
-                    x if x == b'A' as u16 => ctrl.handle_control_click(ControlId::AlphaViewBtn),
-                    x if x == b'O' as u16 => ctrl.handle_control_click(ControlId::CompareOrigBtn),
-                    x if x == b'Z' as u16 => ctrl.handle_control_click(ControlId::ZoomToggleBtn),
-                    _ => {}
-                }
-                0
-            }
-            WM_ACTIVATE => {
-                if (wparam & 0xFFFF) as u32 == WA_INACTIVE
-                    && lparam != ctrl.popup.hwnd as isize
-                {
-                    ctrl.close_popup();
-                }
-                0
-            }
-            WM_KILLFOCUS => {
-                if wparam != ctrl.popup.hwnd as usize {
-                    ctrl.close_popup();
-                }
-                0
-            }
-            WM_APP_ENCODE_DONE => {
-                let latest = ctrl.latest_outcome.lock().ok().and_then(|mut g| g.take());
-                match latest {
-                    Some(WorkerOutcome::Ready(preview)) if preview.generation == ctrl.active_gen => {
-                        ctrl.last_error = None;
-                        ctrl.latest_psnr_db = preview
-                            .mip0
-                            .as_ref()
-                            .and_then(|(rgba, _, _)| compute_mip0_psnr_db(ctrl.input.rgba, rgba));
-                        ctrl.mip_cache.clear();
-                        ctrl.ready_preview = Some(*preview);
-                        if ctrl.pending_save {
-                            ctrl.try_complete_save();
-                        } else {
-                            ctrl.invalidate_main();
-                        }
+                        flush_popup_op(cell);
                     }
-                    Some(WorkerOutcome::Failed(gen, st)) if gen == ctrl.active_gen => {
-                        ctrl.pending_save = false;
-                        ctrl.last_error = Some(format!(
-                            "Encode failed (code {st}). Choose another format or Reset."
-                        ));
-                        ctrl.invalidate_main();
+                    0
+                }
+                WM_DESTROY => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.hwnd_destroyed = true;
+                        ctrl.finish(DialogOutcome::Canceled);
                     }
-                    _ => {}
+                    flush_popup_op(cell);
+                    0
                 }
-                0
-            }
-            WM_TIMER => {
-                if wparam == TIMER_CANCEL_POLL && (ctrl.input.is_canceled)() {
-                    ctrl.finish(DialogOutcome::Canceled);
+                WM_CLOSE => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.finish(DialogOutcome::Canceled);
+                    }
+                    flush_popup_op(cell);
+                    0
                 }
-                0
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            WM_DESTROY => {
-                ctrl.hwnd_destroyed = true;
-                ctrl.finish(DialogOutcome::Canceled);
-                0
-            }
-            WM_CLOSE => {
-                ctrl.finish(DialogOutcome::Canceled);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        }))
+        .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
     }
 
     unsafe extern "system" fn popup_wnd_proc(
@@ -2105,125 +2362,149 @@ mod win32_ui {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_NCCREATE {
-            let cs = &*(lparam as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
+        catch_unwind(AssertUnwindSafe(|| {
+            if msg == WM_NCCREATE {
+                let cs = &*(lparam as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
 
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogController<'static>;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let ctrl = &mut *ptr;
+            let Some(cell) = controller_cell_for(hwnd) else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
 
-        let popup_row_at = |x: i32, y: i32, cr: &RECT, ctrl: &DialogController<'_>| -> Option<usize> {
-            let pad = scale_dip(4, ctrl.dpi);
-            let row_h = scale_dip(32, ctrl.dpi).max(1);
-            if x < 0 || x >= cr.right || y < pad {
-                return None;
-            }
-            let row = ((y - pad) / row_h) as usize;
-            (row < ctrl.popup.items.len()).then_some(row)
-        };
+            let popup_row_at = |x: i32, y: i32, cr: &RECT, ctrl: &DialogController<'_>| -> Option<usize> {
+                let pad = scale_dip(4, ctrl.dpi);
+                let row_h = scale_dip(32, ctrl.dpi).max(1);
+                if x < 0 || x >= cr.right || y < pad {
+                    return None;
+                }
+                let row = ((y - pad) / row_h) as usize;
+                (row < ctrl.popup.items.len()).then_some(row)
+            };
 
-        match msg {
-            WM_MOUSEACTIVATE_CONST => {
-                // Keep main dialog active & focused when user clicks an item in the popup list.
-                MA_NOACTIVATE_CONST
-            }
-            WM_NCDESTROY => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_ERASEBKGND => 1,
-            WM_SETCURSOR => {
-                if (lparam & 0xFFFF) as u32 == HTCLIENT {
-                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                    return 1;
+            match msg {
+                WM_MOUSEACTIVATE_CONST => MA_NOACTIVATE_CONST,
+                WM_NCDESTROY => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.popup.hwnd = null_mut();
+                    }
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_PAINT => {
-                let mut cr = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                GetClientRect(hwnd, &mut cr);
-                ctrl.render_popup(cr.right, cr.bottom);
-                let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                if !hdc.is_null() && !ctrl.popup.dib.mem_dc.is_null() {
-                    BitBlt(hdc, 0, 0, cr.right, cr.bottom, ctrl.popup.dib.mem_dc, 0, 0, SRCCOPY);
+                WM_ERASEBKGND => 1,
+                WM_SETCURSOR => {
+                    if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                        SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                        return 1;
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                EndPaint(hwnd, &ps);
-                0
-            }
-            WM_MOUSEMOVE => {
-                track_leave(hwnd, &mut ctrl.tracking_popup_leave);
-                let (x, y) = signed_xy(lparam);
-                let mut cr = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                GetClientRect(hwnd, &mut cr);
-                let idx = popup_row_at(x, y, &cr, ctrl);
-                if idx != ctrl.popup.hover_index {
-                    ctrl.popup.hover_index = idx;
-                    InvalidateRect(hwnd, null(), 0);
+                WM_PAINT => {
+                    let mut cr = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    GetClientRect(hwnd, &mut cr);
+                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.render_popup(cr.right, cr.bottom);
+                        if !hdc.is_null() && !ctrl.popup.dib.mem_dc.is_null() {
+                            BitBlt(
+                                hdc,
+                                0,
+                                0,
+                                cr.right,
+                                cr.bottom,
+                                ctrl.popup.dib.mem_dc,
+                                0,
+                                0,
+                                SRCCOPY,
+                            );
+                        }
+                    }
+                    EndPaint(hwnd, &ps);
+                    0
                 }
-                0
-            }
-            WM_MOUSELEAVE_CONST => {
-                ctrl.tracking_popup_leave = false;
-                if ctrl.popup.hover_index.is_some() {
-                    ctrl.popup.hover_index = None;
-                    InvalidateRect(hwnd, null(), 0);
+                WM_MOUSEMOVE => {
+                    let (x, y) = signed_xy(lparam);
+                    let mut cr = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    GetClientRect(hwnd, &mut cr);
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        track_leave(hwnd, &mut ctrl.tracking_popup_leave);
+                        let idx = popup_row_at(x, y, &cr, &ctrl);
+                        if idx != ctrl.popup.hover_index {
+                            ctrl.popup.hover_index = idx;
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    0
                 }
-                0
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = signed_xy(lparam);
-                let mut cr = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                GetClientRect(hwnd, &mut cr);
-                ctrl.popup.hover_index = popup_row_at(x, y, &cr, ctrl);
-                SetCapture(hwnd);
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
-            WM_LBUTTONUP => {
-                ReleaseCapture();
-                let (x, y) = signed_xy(lparam);
-                let mut cr = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                GetClientRect(hwnd, &mut cr);
-                if let Some(row) = popup_row_at(x, y, &cr, ctrl) {
-                    ctrl.apply_popup_selection(row);
-                } else {
-                    ctrl.close_popup();
+                WM_MOUSELEAVE_CONST => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.tracking_popup_leave = false;
+                        if ctrl.popup.hover_index.is_some() {
+                            ctrl.popup.hover_index = None;
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    0
                 }
-                0
+                WM_LBUTTONDOWN => {
+                    let (x, y) = signed_xy(lparam);
+                    let mut cr = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    GetClientRect(hwnd, &mut cr);
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.popup.hover_index = popup_row_at(x, y, &cr, &ctrl);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    SetCapture(hwnd);
+                    0
+                }
+                WM_LBUTTONUP => {
+                    let (x, y) = signed_xy(lparam);
+                    let mut cr = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    GetClientRect(hwnd, &mut cr);
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        if let Some(row) = popup_row_at(x, y, &cr, &ctrl) {
+                            ctrl.apply_popup_selection(row);
+                        } else {
+                            ctrl.close_popup();
+                        }
+                    }
+                    ReleaseCapture();
+                    flush_popup_op(cell);
+                    0
+                }
+                WM_CAPTURECHANGED => {
+                    if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                        ctrl.popup.hover_index = None;
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            WM_CAPTURECHANGED => {
-                ctrl.popup.hover_index = None;
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        }))
+        .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
     }
 
     fn current_module_instance() -> *mut c_void {
@@ -2319,7 +2600,7 @@ mod win32_ui {
 
         let popup_wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS,
+            style: 0,
             lpfnWndProc: Some(popup_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -2335,51 +2616,41 @@ mod win32_ui {
 
         let base_w = scale_dip(960, initial_dpi);
         let base_h = scale_dip(672, initial_dpi);
-        let style = WS_OVERLAPPED
-            | WS_CAPTION
-            | WS_SYSMENU
-            | WS_THICKFRAME
-            | WS_MINIMIZEBOX
-            | WS_MAXIMIZEBOX
-            | WS_CLIPCHILDREN;
+        let style = MAIN_WINDOW_STYLE;
 
-        let work = work_area_for(owner_hwnd);
-        let work_w = (work.right - work.left - 32).max(400);
-        let work_h = (work.bottom - work.top - 32).max(320);
-
-        let mut min_win_rect = RECT {
-            left: 0,
-            top: 0,
-            right: scale_dip(740, initial_dpi),
-            bottom: scale_dip(540, initial_dpi),
-        };
-        unsafe {
-            AdjustWindowRectExForDpi(&mut min_win_rect, style, 0, 0, initial_dpi);
-        }
-        let min_outer_w = (min_win_rect.right - min_win_rect.left).min(work_w);
-        let min_outer_h = (min_win_rect.bottom - min_win_rect.top).min(work_h);
-
-        let mut win_rect = RECT {
-            left: 0,
-            top: 0,
-            right: base_w,
-            bottom: base_h,
-        };
-        unsafe {
-            AdjustWindowRectExForDpi(&mut win_rect, style, 0, 0, initial_dpi);
-        }
-        let default_outer_w = (win_rect.right - win_rect.left).min(work_w);
-        let default_outer_h = (win_rect.bottom - win_rect.top).min(work_h);
-
+        let owner_work = work_area_for(owner_hwnd);
         let (center_x, center_y, outer_w, outer_h) =
             if let Some(b) = input.initial_config.dialog_bounds {
-                let ow = b.w.clamp(min_outer_w, work_w);
-                let oh = b.h.clamp(min_outer_h, work_h);
-                let ox = b.x.clamp(work.left, (work.right - ow).max(work.left));
-                let oy = b.y.clamp(work.top, (work.bottom - oh).max(work.top));
+                let saved_rc = RECT {
+                    left: b.x,
+                    top: b.y,
+                    right: b.x.saturating_add(b.w),
+                    bottom: b.y.saturating_add(b.h),
+                };
+                let saved_work = work_area_for_rect(saved_rc);
+                let sw_w = (saved_work.right - saved_work.left).max(200);
+                let sw_h = (saved_work.bottom - saved_work.top).max(200);
+                let (min_ow, min_oh) = min_track_size_for(null_mut(), initial_dpi);
+                let ow = b.w.clamp(min_ow.min(sw_w), sw_w);
+                let oh = b.h.clamp(min_oh.min(sw_h), sw_h);
+                let ox = b.x.clamp(saved_work.left, (saved_work.right - ow).max(saved_work.left));
+                let oy = b.y.clamp(saved_work.top, (saved_work.bottom - oh).max(saved_work.top));
                 (ox, oy, ow, oh)
             } else {
-                let mut ref_rect = work;
+                let work_w = (owner_work.right - owner_work.left - 32).max(400);
+                let work_h = (owner_work.bottom - owner_work.top - 32).max(320);
+                let mut win_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: base_w,
+                    bottom: base_h,
+                };
+                unsafe {
+                    AdjustWindowRectExForDpi(&mut win_rect, style, 0, 0, initial_dpi);
+                }
+                let default_outer_w = (win_rect.right - win_rect.left).min(work_w);
+                let default_outer_h = (win_rect.bottom - win_rect.top).min(work_h);
+                let mut ref_rect = owner_work;
                 if !owner_hwnd.is_null() {
                     unsafe {
                         GetWindowRect(owner_hwnd, &mut ref_rect);
@@ -2388,8 +2659,8 @@ mod win32_ui {
                 let cx = ref_rect.left + ((ref_rect.right - ref_rect.left) - default_outer_w) / 2;
                 let cy = ref_rect.top + ((ref_rect.bottom - ref_rect.top) - default_outer_h) / 2;
                 (
-                    cx.clamp(work.left, (work.right - default_outer_w).max(work.left)),
-                    cy.clamp(work.top, (work.bottom - default_outer_h).max(work.top)),
+                    cx.clamp(owner_work.left, (owner_work.right - default_outer_w).max(owner_work.left)),
+                    cy.clamp(owner_work.top, (owner_work.bottom - default_outer_h).max(owner_work.top)),
                     default_outer_w,
                     default_outer_h,
                 )
@@ -2399,8 +2670,9 @@ mod win32_ui {
         let job_gen = Arc::new(AtomicU64::new(1));
         let cancel_worker = Arc::new(AtomicBool::new(false));
         let latest_outcome: Arc<Mutex<Option<WorkerOutcome>>> = Arc::new(Mutex::new(None));
+        let container_explicit = input.initial_config.container != ContainerSetting::Auto;
 
-        let mut controller = DialogController {
+        let ctrl_cell = RefCell::new(DialogController {
             input,
             palette,
             state,
@@ -2415,6 +2687,7 @@ mod win32_ui {
                 open_kind: None,
                 hover_index: None,
                 items: Vec::new(),
+                mip_values: Vec::new(),
             },
             main_hwnd: null_mut(),
             hovered: None,
@@ -2436,12 +2709,76 @@ mod win32_ui {
             captured_bounds: None,
             pending_save: false,
             hwnd_destroyed: false,
+            container_explicit,
+            pending_popup_op: None,
             outcome: None,
             subtitle_text,
+        });
+
+        struct WindowCleanupGuard<'g, 'a> {
+            ctrl_cell: &'g RefCell<DialogController<'a>>,
+            main_cls_w: &'g [u16],
+            popup_cls_w: &'g [u16],
+            popup_registered: bool,
+            hinst: *mut c_void,
+            owner_hwnd: HWND,
+            owner_guard: Option<ModalOwnerGuard>,
+            main_hwnd: HWND,
+        }
+
+        impl Drop for WindowCleanupGuard<'_, '_> {
+            fn drop(&mut self) {
+                let mut popup_hwnd = null_mut();
+                let mut destroyed = true;
+                if let Ok(mut ctrl) = self.ctrl_cell.try_borrow_mut() {
+                    ctrl.cancel_worker.store(true, Ordering::SeqCst);
+                    ctrl.job_tx.take();
+                    popup_hwnd = ctrl.popup.hwnd;
+                    ctrl.popup.hwnd = null_mut();
+                    destroyed = ctrl.hwnd_destroyed;
+                    ctrl.main_hwnd = null_mut();
+                }
+
+                // Restore owner enablement before destroying owned HWNDs so activation returns cleanly.
+                drop(self.owner_guard.take());
+                if !self.owner_hwnd.is_null() && unsafe { IsWindow(self.owner_hwnd) } != 0 {
+                    unsafe {
+                        SetForegroundWindow(self.owner_hwnd);
+                    }
+                }
+
+                unsafe {
+                    if !popup_hwnd.is_null() && IsWindow(popup_hwnd) != 0 {
+                        SetWindowLongPtrW(popup_hwnd, GWLP_USERDATA, 0);
+                        DestroyWindow(popup_hwnd);
+                    }
+                    if !destroyed && !self.main_hwnd.is_null() && IsWindow(self.main_hwnd) != 0 {
+                        SetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA, 0);
+                        DestroyWindow(self.main_hwnd);
+                    }
+                    if self.popup_registered {
+                        UnregisterClassW(self.popup_cls_w.as_ptr(), self.hinst);
+                    }
+                    UnregisterClassW(self.main_cls_w.as_ptr(), self.hinst);
+                }
+            }
+        }
+
+        // Declared after `ctrl_cell` so its `Drop` ALWAYS destroys windows & clears GWLP_USERDATA
+        // before `ctrl_cell` leaves the stack, even during a panic unwind.
+        let mut cleanup_guard = WindowCleanupGuard {
+            ctrl_cell: &ctrl_cell,
+            main_cls_w: &main_cls_w,
+            popup_cls_w: &popup_cls_w,
+            popup_registered,
+            hinst,
+            owner_hwnd,
+            owner_guard: None,
+            main_hwnd: null_mut(),
         };
 
         let title_w = utf16_null(&format!("Save DDS — {file_name}"));
-        let ctrl_ptr = (&mut controller as *mut DialogController<'_>).cast::<c_void>();
+        let ctrl_ptr = (&ctrl_cell as *const RefCell<DialogController<'_>>).cast::<c_void>();
         let main_hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -2459,15 +2796,9 @@ mod win32_ui {
             )
         };
         if main_hwnd.is_null() {
-            unsafe {
-                if popup_registered {
-                    UnregisterClassW(popup_cls_w.as_ptr(), hinst);
-                }
-                UnregisterClassW(main_cls_w.as_ptr(), hinst);
-            }
             return DialogOutcome::Error(status::INTERNAL);
         }
-        controller.main_hwnd = main_hwnd;
+        cleanup_guard.main_hwnd = main_hwnd;
 
         let mut client_rc = RECT {
             left: 0,
@@ -2479,11 +2810,16 @@ mod win32_ui {
             GetClientRect(main_hwnd, &mut client_rc);
         }
         let actual_dpi = unsafe { GetDpiForWindow(main_hwnd) };
-        if actual_dpi >= 96 {
-            controller.dpi = actual_dpi;
+        {
+            let mut ctrl = ctrl_cell.borrow_mut();
+            ctrl.main_hwnd = main_hwnd;
+            if actual_dpi >= 96 {
+                ctrl.dpi = actual_dpi;
+                ctrl.fonts.ensure_dpi(actual_dpi);
+            }
+            ctrl.layout = DialogLayout::compute(client_rc.right, client_rc.bottom, ctrl.dpi);
+            apply_dwm_chrome(main_hwnd, &ctrl.palette);
         }
-        controller.layout = DialogLayout::compute(client_rc.right, client_rc.bottom, controller.dpi);
-        apply_dwm_chrome(main_hwnd, &controller.palette);
 
         if popup_registered {
             let popup_hwnd = unsafe {
@@ -2499,17 +2835,18 @@ mod win32_ui {
                     main_hwnd,
                     null_mut(),
                     hinst,
-                    (&mut controller as *mut DialogController<'_>).cast::<c_void>(),
+                    ctrl_ptr,
                 )
             };
             if !popup_hwnd.is_null() {
-                apply_dwm_chrome(popup_hwnd, &controller.palette);
-                controller.popup.hwnd = popup_hwnd;
+                let mut ctrl = ctrl_cell.borrow_mut();
+                apply_dwm_chrome(popup_hwnd, &ctrl.palette);
+                ctrl.popup.hwnd = popup_hwnd;
             }
         }
 
         // Enqueue initial encode job before spawning worker thread inside scope
-        if let Some(tx) = &controller.job_tx {
+        if let Some(tx) = &ctrl_cell.borrow().job_tx {
             let _ = tx.send(EncodeJob {
                 generation: 1,
                 plan: initial_plan,
@@ -2524,7 +2861,7 @@ mod win32_ui {
         let worker_stop = Arc::clone(&cancel_worker);
         let worker_out = Arc::clone(&latest_outcome);
 
-        let owner_guard = unsafe { ModalOwnerGuard::acquire(owner_hwnd) };
+        cleanup_guard.owner_guard = Some(unsafe { ModalOwnerGuard::acquire(owner_hwnd) });
 
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -2547,12 +2884,26 @@ mod win32_ui {
                             || worker_gen.load(Ordering::Relaxed) != my_gen
                     };
 
-                    match encode_rgba_with_plan(rgba_slice, img_w, img_h, job.plan, &is_aborted) {
-                        Ok((dds, bytes)) => {
+                    let work_res = catch_unwind(AssertUnwindSafe(|| {
+                        let (dds, bytes) = encode_rgba_with_plan(
+                            rgba_slice,
+                            img_w,
+                            img_h,
+                            job.plan,
+                            &is_aborted,
+                        )?;
+                        if is_aborted() {
+                            return Err(status::CANCELED);
+                        }
+                        let mip0 = decode_mip_rgba8(&dds, 0);
+                        Ok((dds, bytes, mip0))
+                    }));
+
+                    match work_res {
+                        Ok(Ok((dds, bytes, mip0))) => {
                             if is_aborted() {
                                 continue;
                             }
-                            let mip0 = decode_mip_rgba8(&dds, 0);
                             let elapsed_ms = start.elapsed().as_millis() as u64;
                             if let Ok(mut guard) = worker_out.lock() {
                                 *guard = Some(WorkerOutcome::Ready(Box::new(EncodedPreview {
@@ -2567,13 +2918,25 @@ mod win32_ui {
                                 PostMessageW(hwnd_raw as HWND, WM_APP_ENCODE_DONE, 0, 0);
                             }
                         }
-                        Err(st) if st == status::CANCELED => {}
-                        Err(st) => {
+                        Ok(Err(st)) if st == status::CANCELED => {}
+                        Ok(Err(st)) => {
                             if !worker_stop.load(Ordering::Relaxed)
                                 && worker_gen.load(Ordering::Relaxed) == my_gen
                             {
                                 if let Ok(mut guard) = worker_out.lock() {
                                     *guard = Some(WorkerOutcome::Failed(my_gen, st));
+                                }
+                                unsafe {
+                                    PostMessageW(hwnd_raw as HWND, WM_APP_ENCODE_DONE, 0, 0);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if !worker_stop.load(Ordering::Relaxed)
+                                && worker_gen.load(Ordering::Relaxed) == my_gen
+                            {
+                                if let Ok(mut guard) = worker_out.lock() {
+                                    *guard = Some(WorkerOutcome::Failed(my_gen, status::INTERNAL));
                                 }
                                 unsafe {
                                     PostMessageW(hwnd_raw as HWND, WM_APP_ENCODE_DONE, 0, 0);
@@ -2597,50 +2960,164 @@ mod win32_ui {
                 }
             }
 
-            controller.cancel_worker.store(true, Ordering::SeqCst);
-            controller.job_tx.take();
+            if let Ok(mut ctrl) = ctrl_cell.try_borrow_mut() {
+                ctrl.cancel_worker.store(true, Ordering::SeqCst);
+                ctrl.job_tx.take();
+            }
         });
 
-        // Scope has joined the worker thread safely; restore owner enablement before destroying owned HWNDs.
-        drop(owner_guard);
-        if !owner_hwnd.is_null() {
-            unsafe {
-                SetForegroundWindow(owner_hwnd);
+        drop(cleanup_guard);
+
+        let mut ctrl = ctrl_cell.borrow_mut();
+        let outcome = ctrl.outcome.take().unwrap_or(DialogOutcome::Canceled);
+        let bounds = ctrl.captured_bounds;
+        let rem_skip = ctrl.state.remember_and_skip;
+        drop(ctrl);
+
+        match &outcome {
+            DialogOutcome::Save { updated_config: None, .. } => {
+                if !rem_skip && !input.initial_config.show_dialog {
+                    let _ = EncoderConfig::update_dialog_pref_and_bounds_in_host_config_dir(
+                        input.host_config_dir,
+                        true,
+                        bounds,
+                    );
+                } else if let Some(b) = bounds {
+                    let _ = EncoderConfig::update_bounds_only_in_host_config_dir(
+                        input.host_config_dir,
+                        b,
+                    );
+                }
             }
+            DialogOutcome::Canceled => {
+                if let Some(b) = bounds {
+                    let _ = EncoderConfig::update_bounds_only_in_host_config_dir(
+                        input.host_config_dir,
+                        b,
+                    );
+                }
+            }
+            _ => {}
         }
 
-        if !controller.popup.hwnd.is_null() {
-            unsafe {
-                DestroyWindow(controller.popup.hwnd);
-            }
-            controller.popup.hwnd = null_mut();
-        }
-        unsafe {
-            if !controller.hwnd_destroyed {
-                DestroyWindow(main_hwnd);
-            }
-            if popup_registered {
-                UnregisterClassW(popup_cls_w.as_ptr(), hinst);
-            }
-            UnregisterClassW(main_cls_w.as_ptr(), hinst);
-        }
+        outcome
+    }
 
-        if let Some(bounds) = controller.captured_bounds {
-            let needs_bounds_update = !matches!(
-                &controller.outcome,
-                Some(DialogOutcome::Save {
-                    updated_config: Some(_),
-                    ..
-                })
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        #[test]
+        fn worker_failure_disables_save_keeps_dialog_open_and_recovers_on_retry() {
+            let rgba = vec![128u8; 4 * 4 * 4];
+            let dest = PathBuf::from("probe.dds");
+            let input = DialogInput {
+                rgba: &rgba,
+                width: 4,
+                height: 4,
+                preserve_alpha: false,
+                has_real_alpha: false,
+                host_quality: 100,
+                source_meta: None,
+                dest_path: &dest,
+                host_config_dir: None,
+                initial_config: EncoderConfig::default(),
+                is_canceled: &|| false,
+            };
+            let plan = resolve_encode_plan(
+                4,
+                4,
+                false,
+                100,
+                false,
+                None,
+                EncoderConfig::default(),
             );
-            if needs_bounds_update {
-                let _ = EncoderConfig::update_bounds_only_in_host_config_dir(
-                    input.host_config_dir,
-                    bounds,
-                );
-            }
+            let mut ctrl = DialogController {
+                input: &input,
+                palette: crate::theme::build_palette(true, None, 10),
+                state: DialogSettingsState::from_resolved(plan, EncoderConfig::default(), false),
+                plan,
+                layout: DialogLayout::compute(960, 672, 96),
+                dpi: 96,
+                fonts: UiFonts::for_dpi(96),
+                main_dib: DibSurface::new(),
+                popup: PopupMenuState {
+                    hwnd: null_mut(),
+                    dib: DibSurface::new(),
+                    open_kind: None,
+                    hover_index: None,
+                    items: Vec::new(),
+                    mip_values: Vec::new(),
+                },
+                main_hwnd: null_mut(),
+                hovered: None,
+                pressed: None,
+                focused: None,
+                dragging_pan: false,
+                drag_last: (0, 0),
+                tracking_main_leave: false,
+                tracking_popup_leave: false,
+                active_gen: 1,
+                job_gen: Arc::new(AtomicU64::new(1)),
+                cancel_worker: Arc::new(AtomicBool::new(false)),
+                job_tx: None,
+                latest_outcome: Arc::new(Mutex::new(None)),
+                ready_preview: None,
+                mip_cache: HashMap::new(),
+                latest_psnr_db: None,
+                last_error: None,
+                captured_bounds: None,
+                pending_save: true,
+                hwnd_destroyed: false,
+                container_explicit: false,
+                pending_popup_op: None,
+                outcome: None,
+                subtitle_text: String::new(),
+            };
+
+            // Simulate active generation worker failure
+            ctrl.pending_save = false;
+            ctrl.last_error = Some("Encode failed (code 9).".to_string());
+            assert!(!ctrl.save_enabled());
+            assert!(!ctrl.is_control_enabled(ControlId::SaveBtn));
+            ctrl.try_complete_save();
+            assert!(ctrl.outcome.is_none(), "Save must remain disabled during encode error");
+
+            // Changing setting / Reset clears error and re-enables Save
+            ctrl.reset_to_auto();
+            assert!(ctrl.last_error.is_none());
+            assert!(ctrl.save_enabled());
         }
 
-        controller.outcome.take().unwrap_or(DialogOutcome::Canceled)
+        #[test]
+        fn popup_clamp_formula_does_not_panic_on_narrow_work_area() {
+            let work = RECT {
+                left: 0,
+                top: 0,
+                right: 120,
+                bottom: 120,
+            };
+            let avail_w = (work.right - work.left - 8).max(80);
+            let popup_w = 220i32.min(avail_w);
+            let max_px = (work.right - popup_w - 4).max(work.left + 4);
+            let px = 50i32.clamp(work.left + 4, max_px);
+            assert!(px >= work.left + 4 && px <= max_px);
+        }
+
+        #[test]
+        fn dib_surface_null_dc_fails_gracefully_without_leaking() {
+            let mut dib = DibSurface {
+                mem_dc: null_mut(),
+                bitmap: null_mut(),
+                old_obj: null_mut(),
+                pixels: null_mut(),
+                width: 0,
+                height: 0,
+            };
+            assert!(!dib.ensure_size(64, 64));
+            assert!(dib.bitmap.is_null());
+        }
     }
 }

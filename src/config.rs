@@ -1,6 +1,82 @@
 //! Optional user override config (`dds_encoder.ini`) loader and writer.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static INI_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Atomically writes `bytes` to `dest` by writing a sibling temporary file in the same
+/// directory, flushing it, and replacing `dest` so failed/partial writes never corrupt `dest`.
+pub fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let pid = std::process::id();
+
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for _ in 0..8 {
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let (Some(tmp_path), Some(mut file)) = (tmp_path, tmp_file) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file",
+        ));
+    };
+
+    let res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&tmp_path, dest)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn decode_utf16_bytes(rest: &[u8], convert: fn([u8; 2]) -> u16) -> Option<String> {
+    let units: Vec<u16> = rest.as_chunks::<2>().0.iter().copied().map(convert).collect();
+    String::from_utf16(&units).ok()
+}
+
+fn decode_ini_bytes(raw: &[u8]) -> Option<String> {
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16_bytes(rest, u16::from_le_bytes);
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16_bytes(rest, u16::from_be_bytes);
+    }
+    String::from_utf8(raw.to_vec()).ok()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FormatSetting {
@@ -64,6 +140,7 @@ impl MipmapSetting {
         match self {
             MipmapSetting::Auto => "auto".to_string(),
             MipmapSetting::Full => "full".to_string(),
+            MipmapSetting::Max(n) if n <= 1 => "none".to_string(),
             MipmapSetting::Max(n) => format!("max{}", n.clamp(2, 16)),
             MipmapSetting::None => "none".to_string(),
         }
@@ -181,6 +258,7 @@ impl EncoderConfig {
     pub fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
 
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty()
@@ -230,8 +308,9 @@ impl EncoderConfig {
                         "full" | "true" | "yes" => MipmapSetting::Full,
                         "none" | "false" | "no" | "0" | "1" => MipmapSetting::None,
                         other => {
-                            let stripped = other.strip_prefix("max").unwrap_or(other);
+                            let stripped = other.strip_prefix("max").unwrap_or(other).trim();
                             match stripped.parse::<u32>() {
+                                Ok(0 | 1) => MipmapSetting::None,
                                 Ok(n) if (2..=16).contains(&n) => MipmapSetting::Max(n),
                                 _ => cfg.mipmaps,
                             }
@@ -328,8 +407,10 @@ impl EncoderConfig {
         ];
 
         for candidate in candidates {
-            if let Ok(content) = std::fs::read_to_string(&candidate) {
-                return Self::parse(&content);
+            if let Ok(raw) = std::fs::read(&candidate) {
+                if let Some(content) = decode_ini_bytes(&raw) {
+                    return Self::parse(&content);
+                }
             }
         }
 
@@ -344,22 +425,65 @@ impl EncoderConfig {
             ));
         };
 
+        let _lock = INI_WRITE_LOCK.lock().ok();
         let path = Self::plugin_ini_path(base);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, self.to_ini_string())
+        write_bytes_atomic(&path, self.to_ini_string().as_bytes())
     }
 
     pub fn update_bounds_only_in_host_config_dir(
         host_config_dir: Option<&Path>,
         bounds: DialogBounds,
     ) -> std::io::Result<()> {
-        let mut current = Self::load_from_host_config_dir(host_config_dir);
+        let Some(base) = host_config_dir else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "host config directory unavailable",
+            ));
+        };
+
+        let _lock = INI_WRITE_LOCK.lock().ok();
+        let mut current = Self::load_from_host_config_dir(Some(base));
         if current.dialog_bounds == Some(bounds) {
             return Ok(());
         }
         current.dialog_bounds = Some(bounds);
-        current.save_to_host_config_dir(host_config_dir)
+        let path = Self::plugin_ini_path(base);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_bytes_atomic(&path, current.to_ini_string().as_bytes())
+    }
+
+    pub fn update_dialog_pref_and_bounds_in_host_config_dir(
+        host_config_dir: Option<&Path>,
+        show_dialog: bool,
+        bounds: Option<DialogBounds>,
+    ) -> std::io::Result<()> {
+        let Some(base) = host_config_dir else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "host config directory unavailable",
+            ));
+        };
+
+        let _lock = INI_WRITE_LOCK.lock().ok();
+        let mut current = Self::load_from_host_config_dir(Some(base));
+        if current.show_dialog == show_dialog
+            && (bounds.is_none() || current.dialog_bounds == bounds)
+        {
+            return Ok(());
+        }
+        current.show_dialog = show_dialog;
+        if let Some(b) = bounds {
+            current.dialog_bounds = Some(b);
+        }
+        let path = Self::plugin_ini_path(base);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_bytes_atomic(&path, current.to_ini_string().as_bytes())
     }
 }

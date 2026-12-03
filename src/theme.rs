@@ -158,22 +158,57 @@ pub fn build_palette(
 }
 
 pub fn parse_checkerboard_size_from_igconfig(json: &str) -> Option<u32> {
-    let raw = find_json_value_slice(json, "CheckerboardSize")?;
-    let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let val = find_json_value_slice(json, "CheckerboardSize")?;
+    let mut digits = String::new();
+    for ch in val.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let after = val[digits.len()..].trim_start();
+    if !after.is_empty() && !after.starts_with([',', '}', ']']) {
+        return None;
+    }
     digits.parse::<u32>().ok()
 }
 
-pub fn parse_json_string_field(json: &str, key: &str) -> Option<String> {
-    let raw = find_json_value_slice(json, key)?;
-    let rest = raw.strip_prefix('"')?;
+fn parse_json_string_at(s: &str) -> Option<(String, usize)> {
+    let rest = s.strip_prefix('"')?;
     let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
+    let mut iter = rest.char_indices();
+    while let Some((idx, ch)) = iter.next() {
         match ch {
-            '"' => return Some(out),
+            '"' => return Some((out, 1 + idx + ch.len_utf8())),
             '\\' => {
-                if let Some(esc) = chars.next() {
-                    out.push(esc);
+                let (_, esc) = iter.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let mut code = 0u32;
+                        for _ in 0..4 {
+                            let (_, h) = iter.next()?;
+                            let d = h.to_digit(16)?;
+                            code = (code << 4) | d;
+                        }
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        } else {
+                            out.push('\u{FFFD}');
+                        }
+                    }
+                    other => out.push(other),
                 }
             }
             _ => out.push(ch),
@@ -182,33 +217,57 @@ pub fn parse_json_string_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
-pub fn parse_json_bool_field(json: &str, key: &str) -> Option<bool> {
+pub fn parse_json_string_field(json: &str, key: &str) -> Option<String> {
     let raw = find_json_value_slice(json, key)?;
-    if raw.starts_with("true") {
-        Some(true)
-    } else if raw.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
+    parse_json_string_at(raw).map(|(s, _)| s)
 }
 
-fn find_json_value_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let pattern = format!("\"{key}\"");
-    let mut search_from = 0usize;
-    while let Some(rel) = json[search_from..].find(&pattern) {
-        let after_key_idx = search_from + rel + pattern.len();
-        let after_ws = json[after_key_idx..].trim_start();
-        if let Some(after_colon) = after_ws.strip_prefix(':') {
-            return Some(after_colon.trim_start());
+pub fn parse_json_bool_field(json: &str, key: &str) -> Option<bool> {
+    let raw = find_json_value_slice(json, key)?;
+    if let Some(rest) = raw.strip_prefix("true") {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with([',', '}', ']']) {
+            return Some(true);
         }
-        search_from = after_key_idx;
+    } else if let Some(rest) = raw.strip_prefix("false") {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with([',', '}', ']']) {
+            return Some(false);
+        }
     }
     None
 }
 
-/// Parses CSS hex `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` into `RgbColor`.
-pub fn parse_css_hex_rgb(hex: &str) -> Option<RgbColor> {
+fn find_json_value_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    // Walk top/nested JSON tokens cleanly so keys inside string values are never matched.
+    let mut i = 0usize;
+    let bytes = json.as_bytes();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if let Some((parsed_key, consumed)) = parse_json_string_at(&json[i..]) {
+                    let after_key = json[i + consumed..].trim_start();
+                    if let Some(after_colon) = after_key.strip_prefix(':') {
+                        if parsed_key == key {
+                            return Some(after_colon.trim_start());
+                        }
+                    }
+                    i += consumed;
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                let ch_len = json[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+    }
+    None
+}
+
+/// Parses CSS hex `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` into `(RgbColor, alpha)`.
+pub fn parse_css_hex_rgba(hex: &str) -> Option<(RgbColor, u8)> {
     let h = hex.trim().strip_prefix('#')?;
     let bytes = h.as_bytes();
     let hex_nib = |b: u8| -> Option<u8> {
@@ -228,15 +287,42 @@ pub fn parse_css_hex_rgb(hex: &str) -> Option<RgbColor> {
             let r = hex_nib(bytes[0])? * 17;
             let g = hex_nib(bytes[1])? * 17;
             let b = hex_nib(bytes[2])? * 17;
-            Some(RgbColor::new(r, g, b))
+            let a = if bytes.len() == 4 {
+                hex_nib(bytes[3])? * 17
+            } else {
+                255
+            };
+            Some((RgbColor::new(r, g, b), a))
         }
         6 | 8 => {
             let r = hex_pair(bytes[0], bytes[1])?;
             let g = hex_pair(bytes[2], bytes[3])?;
             let b = hex_pair(bytes[4], bytes[5])?;
-            Some(RgbColor::new(r, g, b))
+            let a = if bytes.len() == 8 {
+                hex_pair(bytes[6], bytes[7])?
+            } else {
+                255
+            };
+            Some((RgbColor::new(r, g, b), a))
         }
         _ => None,
+    }
+}
+
+/// Parses CSS hex `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` into `RgbColor`.
+pub fn parse_css_hex_rgb(hex: &str) -> Option<RgbColor> {
+    parse_css_hex_rgba(hex).map(|(col, _)| col)
+}
+
+fn composite_theme_color(base: RgbColor, hex: &str) -> Option<RgbColor> {
+    let (fg, alpha) = parse_css_hex_rgba(hex)?;
+    if alpha == 0 {
+        return None;
+    }
+    if alpha >= 96 {
+        Some(fg)
+    } else {
+        Some(base.lerp(fg, alpha as f32 / 255.0))
     }
 }
 
@@ -249,10 +335,12 @@ pub fn palette_from_igtheme(
     let is_dark = parse_json_bool_field(theme_json, "IsDarkMode").unwrap_or(fallback_dark);
     let mut pal = build_palette(is_dark, system_accent_abgr, checkerboard_size);
 
-    let bg = parse_json_string_field(theme_json, "BgColor").and_then(|s| parse_css_hex_rgb(&s));
-    let menu =
-        parse_json_string_field(theme_json, "MenuBgColor").and_then(|s| parse_css_hex_rgb(&s));
-    let text = parse_json_string_field(theme_json, "TextColor").and_then(|s| parse_css_hex_rgb(&s));
+    let bg = parse_json_string_field(theme_json, "BgColor")
+        .and_then(|s| composite_theme_color(pal.window_bg, &s));
+    let menu = parse_json_string_field(theme_json, "MenuBgColor")
+        .and_then(|s| composite_theme_color(pal.card_bg, &s));
+    let text = parse_json_string_field(theme_json, "TextColor")
+        .and_then(|s| composite_theme_color(pal.window_bg, &s));
 
     // Built-in Kobe uses alpha-blended #151b1faa / #fffa with exact tuned surfaces; apply full
     // derivation whenever custom theme colors differ from Kobe defaults.

@@ -78,6 +78,230 @@ static TEST_HOST_API: IGHostApi = IGHostApi {
     core: &TEST_HOST_CORE,
 };
 
+static HOST_CORE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static DIALOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TEST_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn lock_unpoisoned(m: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct HostApiResetGuard;
+
+impl Drop for HostApiResetGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, test_host_api());
+        }
+    }
+}
+
+struct TempDir {
+    path: std::path::PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEST_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ig_rusty_dds_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn join(&self, name: &str) -> std::path::PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_raw_dds_bytes(
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_count: u32,
+    pf_flags: u32,
+    fourcc: &[u8; 4],
+    bit_count: u32,
+    masks: [u32; 4],
+    dx10: Option<(u32, u32, u32)>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![0u8; 128 + if dx10.is_some() { 20 } else { 0 }];
+    out[0..4].copy_from_slice(b"DDS ");
+    out[4..8].copy_from_slice(&124u32.to_le_bytes()); // dwSize
+    let mut flags: u32 = 0x1 | 0x2 | 0x4 | 0x1000; // CAPS | HEIGHT | WIDTH | PIXELFORMAT
+    if mip_count > 1 {
+        flags |= 0x20000;
+    }
+    if depth > 1 {
+        flags |= 0x800000;
+    }
+    out[8..12].copy_from_slice(&flags.to_le_bytes());
+    out[12..16].copy_from_slice(&height.to_le_bytes());
+    out[16..20].copy_from_slice(&width.to_le_bytes());
+    out[24..28].copy_from_slice(&depth.to_le_bytes());
+    out[28..32].copy_from_slice(&mip_count.to_le_bytes());
+    // DDPIXELFORMAT at offset 76
+    out[76..80].copy_from_slice(&32u32.to_le_bytes());
+    out[80..84].copy_from_slice(&pf_flags.to_le_bytes());
+    out[84..88].copy_from_slice(fourcc);
+    out[88..92].copy_from_slice(&bit_count.to_le_bytes());
+    out[92..96].copy_from_slice(&masks[0].to_le_bytes());
+    out[96..100].copy_from_slice(&masks[1].to_le_bytes());
+    out[100..104].copy_from_slice(&masks[2].to_le_bytes());
+    out[104..108].copy_from_slice(&masks[3].to_le_bytes());
+    // dwCaps at offset 108
+    out[108..112].copy_from_slice(&0x1000u32.to_le_bytes());
+    if let Some((dxgi_fmt, res_dim, misc_flags2)) = dx10 {
+        out[128..132].copy_from_slice(&dxgi_fmt.to_le_bytes());
+        out[132..136].copy_from_slice(&res_dim.to_le_bytes());
+        out[140..144].copy_from_slice(&1u32.to_le_bytes()); // arraySize
+        out[144..148].copy_from_slice(&misc_flags2.to_le_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+#[cfg(windows)]
+mod win_test_ui {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        SendMessageTimeoutW, GW_OWNER, SMTO_ABORTIFHUNG, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL,
+    };
+
+    pub fn find_visible_dialog_by_title(title: &str) -> HWND {
+        struct FindMain {
+            title: Vec<u16>,
+            found: isize,
+        }
+        unsafe extern "system" fn find_proc(hwnd: HWND, lparam: isize) -> i32 {
+            let ctx = &mut *(lparam as *mut FindMain);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != std::process::id() {
+                return 1;
+            }
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 && buf[..len as usize] == ctx.title[..] {
+                ctx.found = hwnd as isize;
+                return 0;
+            }
+            1
+        }
+
+        let target: Vec<u16> = title.encode_utf16().collect();
+        for _ in 0..120 {
+            let mut ctx = FindMain {
+                title: target.clone(),
+                found: 0,
+            };
+            unsafe {
+                EnumWindows(Some(find_proc), (&mut ctx as *mut FindMain) as isize);
+            }
+            if ctx.found != 0 {
+                return ctx.found as HWND;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::ptr::null_mut()
+    }
+
+    pub fn find_visible_popup_for_owner(owner: HWND) -> HWND {
+        struct FindPopup {
+            owner: isize,
+            found: isize,
+        }
+        unsafe extern "system" fn find_popup_proc(hwnd: HWND, lparam: isize) -> i32 {
+            let ctx = &mut *(lparam as *mut FindPopup);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            if GetWindow(hwnd, GW_OWNER) as isize == ctx.owner {
+                ctx.found = hwnd as isize;
+                return 0;
+            }
+            1
+        }
+
+        for _ in 0..40 {
+            let mut ctx = FindPopup {
+                owner: owner as isize,
+                found: 0,
+            };
+            unsafe {
+                EnumWindows(Some(find_popup_proc), (&mut ctx as *mut FindPopup) as isize);
+            }
+            if ctx.found != 0 {
+                return ctx.found as HWND;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        std::ptr::null_mut()
+    }
+
+    pub struct CancelOnDrop<'a>(pub &'a std::sync::atomic::AtomicBool);
+
+    impl Drop for CancelOnDrop<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn sync_window(hwnd: HWND) {
+        let mut res = 0usize;
+        unsafe {
+            SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut res);
+        }
+    }
+
+    pub fn wait_until_hidden(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+        for _ in 0..80 {
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    pub fn send_key(hwnd: HWND, vk: u16, lparam: isize) {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+                vk as usize,
+                lparam,
+            );
+        }
+    }
+
+    pub fn click_client(hwnd: HWND, cx: i32, cy: i32) {
+        let lp = (((cy & 0xFFFF) << 16) | (cx & 0xFFFF)) as isize;
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(hwnd, WM_LBUTTONDOWN, 1, lp);
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(hwnd, WM_LBUTTONUP, 0, lp);
+        }
+    }
+}
+
 fn test_host_api() -> *const IGHostApi {
     &TEST_HOST_API
 }
@@ -110,6 +334,7 @@ fn abi_struct_layouts_match_64bit_c_header() {
 
 #[test]
 fn entry_point_rejects_bad_major_abi_or_null_host() {
+    let _host_guard = lock_unpoisoned(&HOST_CORE_TEST_LOCK);
     let host = test_host_api();
 
     unsafe {
@@ -120,6 +345,7 @@ fn entry_point_rejects_bad_major_abi_or_null_host() {
 
 #[test]
 fn entry_point_advertises_dds_encode_only_codec() {
+    let _host_guard = lock_unpoisoned(&HOST_CORE_TEST_LOCK);
     let host = test_host_api();
 
     unsafe {
@@ -452,6 +678,7 @@ fn load_from_host_config_dir_reads_plugin_ini() {
 
 #[test]
 fn c_abi_encode_static_raster_writes_file_and_validates_inputs() {
+    let _host_guard = lock_unpoisoned(&HOST_CORE_TEST_LOCK);
     let host = test_host_api();
 
     unsafe {
@@ -462,9 +689,8 @@ fn c_abi_encode_static_raster_writes_file_and_validates_inputs() {
         assert_eq!((plugin.get_codec.unwrap())(0, &mut codec_ptr), status::OK);
         let encode = (*codec_ptr).encode_static_raster.expect("EncodeStaticRaster");
 
-        let temp_dir = std::env::temp_dir();
-        let out_path = temp_dir.join("ig_rusty_dds_test_out.dds");
-        let _ = std::fs::remove_file(&out_path);
+        let tmp = TempDir::new("c_abi_enc");
+        let out_path = tmp.join("out.dds");
         let out_utf16 = to_utf16(out_path.to_str().unwrap());
 
         let mut pixels = vec![255u8; 8 * 8 * 4];
@@ -549,7 +775,7 @@ fn c_abi_encode_static_raster_writes_file_and_validates_inputs() {
         std::fs::remove_file(&out_path).unwrap();
 
         // SourceFilePath pointing to no-mip D3D9 DXT1 preserves no-mipmap DXT1 over C ABI
-        let synth_src = temp_dir.join("ig_rusty_dds_nomip_src.dds");
+        let synth_nomip_src = tmp.join("src_nomip.dds");
         let nomip_plan = resolve_encode_plan(
             8,
             8,
@@ -564,9 +790,10 @@ fn c_abi_encode_static_raster_writes_file_and_validates_inputs() {
                 ..EncoderConfig::default()
             },
         );
-        let (_, synth_bytes) = encode_rgba_with_plan(&vec![255u8; 8 * 8 * 4], 8, 8, nomip_plan, &|| false).unwrap();
-        std::fs::write(&synth_src, &synth_bytes).unwrap();
-        let src_dds_path = to_utf16(synth_src.to_str().unwrap());
+        let (_, synth_src_bytes) =
+            encode_rgba_with_plan(&vec![255u8; 8 * 8 * 4], 8, 8, nomip_plan, &|| false).unwrap();
+        std::fs::write(&synth_nomip_src, &synth_src_bytes).unwrap();
+        let src_dds_path = to_utf16(synth_nomip_src.to_str().unwrap());
         for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
@@ -583,7 +810,6 @@ fn c_abi_encode_static_raster_writes_file_and_validates_inputs() {
         assert_eq!(dds_src.get_d3d_format(), Some(D3DFormat::DXT1));
         assert_eq!(dds_src.get_num_mipmap_levels(), 1);
         std::fs::remove_file(&out_path).unwrap();
-        let _ = std::fs::remove_file(&synth_src);
     }
 }
 
@@ -791,13 +1017,18 @@ fn ui_layout_hit_tests_remaining_controls_actual_zoom_and_summary() {
 #[cfg(windows)]
 #[test]
 fn dialog_window_opens_renders_and_cancels_cleanly() {
+    let _dlg_guard = lock_unpoisoned(&DIALOG_TEST_LOCK);
     let cancel = AtomicBool::new(false);
     let rgba = [90u8, 140, 220, 255].repeat(16 * 16);
-    let out_path = std::env::temp_dir().join("ig_rusty_dds_dialog_cancel_probe.dds");
+    let tmp = TempDir::new("dlg_cancel");
+    let out_path = tmp.join("cancel_probe.dds");
 
     let outcome = std::thread::scope(|s| {
         s.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(180));
+            let hwnd = win_test_ui::find_visible_dialog_by_title("Save DDS — cancel_probe.dds");
+            if !hwnd.is_null() {
+                win_test_ui::sync_window(hwnd);
+            }
             cancel.store(true, Ordering::SeqCst);
         });
 
@@ -824,15 +1055,16 @@ fn dialog_window_opens_renders_and_cancels_cleanly() {
 }
 
 #[test]
-fn plugin_version_is_1_0_0_across_metadata() {
+fn plugin_version_is_1_1_0_across_metadata() {
+    let _host_guard = lock_unpoisoned(&HOST_CORE_TEST_LOCK);
     let host = test_host_api();
     unsafe {
         let plugin_api = ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, host);
         assert!(!plugin_api.is_null());
         let plugin = &*plugin_api;
-        assert_eq!(ig_str_to_string(plugin.info.version), "1.0.0");
+        assert_eq!(ig_str_to_string(plugin.info.version), "1.1.0");
     }
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
 }
 
 #[test]
@@ -1168,6 +1400,7 @@ fn encode_rdo_and_max_mip_cap_and_alpha_modes() {
 
 #[test]
 fn c_abi_decodes_ldr_srgb_bc4_cubemap_and_hdr_bc6h_and_frees_stack_copy() {
+    let _host_guard = lock_unpoisoned(&HOST_CORE_TEST_LOCK);
     let host = test_host_api();
     let plugin_api = unsafe { ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, host) };
     let plugin = unsafe { &*plugin_api };
@@ -1487,13 +1720,14 @@ fn ui_layout_tab_order_respects_disabled_controls_and_summary_formats_v1_metadat
 #[cfg(windows)]
 #[test]
 fn dialog_modal_owner_guard_and_live_keyboard_interactions_work() {
-    use windows_sys::Win32::Foundation::HWND;
+    let _dlg_guard = lock_unpoisoned(&DIALOG_TEST_LOCK);
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         EnableWindow, IsWindowEnabled, VK_ESCAPE, VK_TAB,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
-        PostMessageW, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+        CreateWindowExW, DestroyWindow, GetClientRect, PostMessageW, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     };
 
     // 1. Verify RAII ModalOwnerGuard restores enabled state on drop
@@ -1527,67 +1761,40 @@ fn dialog_modal_owner_guard_and_live_keyboard_interactions_work() {
         DestroyWindow(owner);
     }
 
-    // 2. Drive the live Export DDS dialog with Tab, Alpha('A'), Compare('O'), Zoom('Z'), and Esc
+    // 2. Drive the live Export DDS dialog with Tab, Alpha('A'), Compare('O'), Zoom('Z'), canvas dblclk, and Esc
     let rgba = [90u8, 140, 220, 128].repeat(16 * 16);
-    let out_path = std::env::temp_dir().join("ig_rusty_dds_live_ux_probe.dds");
-    let target_title: Vec<u16> = "Save DDS — ig_rusty_dds_live_ux_probe.dds\0"
-        .encode_utf16()
-        .collect();
+    let tmp = TempDir::new("live_kbd");
+    let out_path = tmp.join("live_ux_probe.dds");
     let fallback_cancel = AtomicBool::new(false);
     let esc_posted = AtomicBool::new(false);
 
     let outcome = std::thread::scope(|s| {
         s.spawn(|| {
-            struct FindCtx {
-                title: Vec<u16>,
-                found: isize,
-            }
-            unsafe extern "system" fn find_proc(hwnd: HWND, lparam: isize) -> i32 {
-                let ctx = &mut *(lparam as *mut FindCtx);
-                if IsWindowVisible(hwnd) == 0 {
-                    return 1;
-                }
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, &mut pid);
-                if pid != std::process::id() {
-                    return 1;
-                }
-                let mut buf = [0u16; 128];
-                let len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
-                    hwnd,
-                    buf.as_mut_ptr(),
-                    buf.len() as i32,
-                );
-                if len > 0 && buf[..len as usize] == ctx.title[..ctx.title.len() - 1] {
-                    ctx.found = hwnd as isize;
-                    return 0;
-                }
-                1
-            }
-
-            let mut hwnd: HWND = std::ptr::null_mut();
-            for _ in 0..80 {
-                let mut ctx = FindCtx {
-                    title: target_title.clone(),
-                    found: 0,
-                };
-                unsafe {
-                    EnumWindows(Some(find_proc), (&mut ctx as *mut FindCtx) as isize);
-                }
-                if ctx.found != 0 {
-                    hwnd = ctx.found as HWND;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
+            let hwnd = win_test_ui::find_visible_dialog_by_title("Save DDS — live_ux_probe.dds");
             if !hwnd.is_null() {
+                let mut cr = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let dpi = unsafe {
+                    GetClientRect(hwnd, &mut cr);
+                    GetDpiForWindow(hwnd).max(96)
+                };
+                let lay = DialogLayout::compute(cr.right, cr.bottom, dpi);
+                let cx = lay.preview_canvas.x + lay.preview_canvas.w / 2;
+                let cy = lay.preview_canvas.y + lay.preview_canvas.h / 2;
+                let dbl_lp = (((cy & 0xFFFF) << 16) | (cx & 0xFFFF)) as isize;
                 unsafe {
                     PostMessageW(hwnd, WM_KEYDOWN, VK_TAB as usize, 0);
                     PostMessageW(hwnd, WM_KEYDOWN, 'A' as usize, 0);
                     PostMessageW(hwnd, WM_KEYDOWN, 'O' as usize, 0);
                     PostMessageW(hwnd, WM_KEYDOWN, 'Z' as usize, 0);
-                    PostMessageW(hwnd, WM_LBUTTONDBLCLK, 0, ((400i32 << 16) | 500i32) as isize);
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    PostMessageW(hwnd, WM_LBUTTONDBLCLK, 0, dbl_lp);
+                }
+                win_test_ui::sync_window(hwnd);
+                unsafe {
                     if PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0) != 0 {
                         esc_posted.store(true, Ordering::SeqCst);
                     } else {
@@ -1627,6 +1834,7 @@ fn dialog_modal_owner_guard_and_live_keyboard_interactions_work() {
 
 #[test]
 fn c_abi_decodes_d3d9_fixtures_and_applies_full_custom_ini_over_abi() {
+    let _host_guard = lock_unpoisoned(&HOST_CORE_TEST_LOCK);
     use ig_rusty_dds::abi::{IGImageInfo, IGPixelBuffer, IG_PLUGIN_ABI_VERSION};
     use ig_rusty_dds::ig_plugin_get_api;
 
@@ -1742,102 +1950,24 @@ fn c_abi_decodes_d3d9_fixtures_and_applies_full_custom_ini_over_abi() {
 #[cfg(windows)]
 #[test]
 fn dialog_dropdown_click_changes_format_and_saves() {
-    use windows_sys::Win32::Foundation::{HWND, RECT};
+    let _dlg_guard = lock_unpoisoned(&DIALOG_TEST_LOCK);
+    use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClientRect, GetWindow, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SendMessageW, GW_OWNER,
-        WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        GetClientRect, GetWindowRect, IsWindowVisible, PostMessageW, SendMessageW, WM_ACTIVATE,
+        WM_KEYDOWN, WM_LBUTTONDOWN,
     };
 
     let rgba = [90u8, 140, 220, 255].repeat(16 * 16);
-    let out_path = std::env::temp_dir().join("ig_rusty_dds_dropdown_probe.dds");
-    let target_title: Vec<u16> = "Save DDS — ig_rusty_dds_dropdown_probe.dds\0"
-        .encode_utf16()
-        .collect();
+    let tmp = TempDir::new("dropdown_click");
+    let out_path = tmp.join("dropdown_probe.dds");
     let fallback_cancel = AtomicBool::new(false);
 
     let outcome = std::thread::scope(|s| {
         s.spawn(|| {
-            struct FindMain {
-                title: Vec<u16>,
-                found: isize,
-            }
-            unsafe extern "system" fn find_main_proc(hwnd: HWND, lparam: isize) -> i32 {
-                let ctx = &mut *(lparam as *mut FindMain);
-                if IsWindowVisible(hwnd) == 0 {
-                    return 1;
-                }
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, &mut pid);
-                if pid != std::process::id() {
-                    return 1;
-                }
-                let mut buf = [0u16; 128];
-                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-                if len > 0 && buf[..len as usize] == ctx.title[..ctx.title.len() - 1] {
-                    ctx.found = hwnd as isize;
-                    return 0;
-                }
-                1
-            }
-
-            struct FindPopup {
-                owner: isize,
-                found: isize,
-            }
-            unsafe extern "system" fn find_popup_proc(hwnd: HWND, lparam: isize) -> i32 {
-                let ctx = &mut *(lparam as *mut FindPopup);
-                if IsWindowVisible(hwnd) == 0 {
-                    return 1;
-                }
-                let own = GetWindow(hwnd, GW_OWNER);
-                if own as isize == ctx.owner {
-                    ctx.found = hwnd as isize;
-                    return 0;
-                }
-                1
-            }
-
-            let find_visible_popup = |owner: HWND| -> HWND {
-                for _ in 0..20 {
-                    let mut fpop = FindPopup {
-                        owner: owner as isize,
-                        found: 0,
-                    };
-                    unsafe {
-                        EnumWindows(Some(find_popup_proc), (&mut fpop as *mut FindPopup) as isize);
-                    }
-                    if fpop.found != 0 {
-                        return fpop.found as HWND;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                std::ptr::null_mut()
-            };
-
-            let click_client = |hwnd: HWND, cx: i32, cy: i32| unsafe {
-                let lp = (((cy & 0xFFFF) << 16) | (cx & 0xFFFF)) as isize;
-                PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lp);
-                PostMessageW(hwnd, WM_LBUTTONUP, 0, lp);
-            };
-
-            let mut main_hwnd: HWND = std::ptr::null_mut();
-            for _ in 0..80 {
-                let mut ctx = FindMain {
-                    title: target_title.clone(),
-                    found: 0,
-                };
-                unsafe {
-                    EnumWindows(Some(find_main_proc), (&mut ctx as *mut FindMain) as isize);
-                }
-                if ctx.found != 0 {
-                    main_hwnd = ctx.found as HWND;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
+            let main_hwnd =
+                win_test_ui::find_visible_dialog_by_title("Save DDS — dropdown_probe.dds");
             if main_hwnd.is_null() {
                 fallback_cancel.store(true, Ordering::SeqCst);
                 return;
@@ -1858,14 +1988,13 @@ fn dialog_dropdown_click_changes_format_and_saves() {
             let row_h = scale_dip(32, dpi);
 
             // 1. Open Format dropdown and verify WM_MOUSEACTIVATE keeps main dialog active (MA_NOACTIVATE=3)
-            click_client(
+            win_test_ui::click_client(
                 main_hwnd,
                 layout.format_box.x + layout.format_box.w / 2,
                 layout.format_box.y + layout.format_box.h / 2,
             );
-            std::thread::sleep(std::time::Duration::from_millis(60));
 
-            let popup_hwnd = find_visible_popup(main_hwnd);
+            let popup_hwnd = win_test_ui::find_visible_popup_for_owner(main_hwnd);
             if popup_hwnd.is_null() {
                 unsafe {
                     PostMessageW(main_hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
@@ -1908,28 +2037,27 @@ fn dialog_dropdown_click_changes_format_and_saves() {
             assert_ne!(unsafe { IsWindowVisible(popup_hwnd) }, 0);
 
             // Select row 5 (BC7) via click
-            click_client(
+            win_test_ui::click_client(
                 popup_hwnd,
                 (pr.right - pr.left) / 2,
                 pad + 5 * row_h + row_h / 2,
             );
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            win_test_ui::sync_window(main_hwnd);
             assert_eq!(unsafe { IsWindowVisible(popup_hwnd) }, 0);
 
             // 2. Open Mipmaps dropdown and select row 4 (None -> 1 level) via click
-            click_client(
+            win_test_ui::click_client(
                 main_hwnd,
                 layout.mipmaps_box.x + layout.mipmaps_box.w / 2,
                 layout.mipmaps_box.y + layout.mipmaps_box.h / 2,
             );
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            let popup2 = find_visible_popup(main_hwnd);
+            let popup2 = win_test_ui::find_visible_popup_for_owner(main_hwnd);
             assert!(!popup2.is_null());
             unsafe {
                 GetWindowRect(popup2, &mut pr);
             }
-            click_client(popup2, (pr.right - pr.left) / 2, pad + 4 * row_h + row_h / 2);
-            std::thread::sleep(std::time::Duration::from_millis(120));
+            win_test_ui::click_client(popup2, (pr.right - pr.left) / 2, pad + 4 * row_h + row_h / 2);
+            win_test_ui::sync_window(main_hwnd);
 
             unsafe {
                 PostMessageW(main_hwnd, WM_KEYDOWN, VK_RETURN as usize, 0);
@@ -1968,4 +2096,1360 @@ fn dialog_dropdown_click_changes_format_and_saves() {
         }
         other => panic!("expected Save outcome after clicking popup options + Enter, got {other:?}"),
     }
+}
+
+
+#[test]
+fn abi_hardening_versions_struct_sizes_config_dir_logging_and_paths() {
+    use ig_rusty_dds::abi::{
+        status, IGCodecApi, IGCodecCapability, IGEncodeOptions, IGHostApi, IGHostCoreApi,
+        IGImageInfo, IGPixelBuffer, IGStringRef, IG_PLUGIN_ABI_VERSION,
+    };
+
+    let _host_guard = lock_unpoisoned(&HOST_CORE_TEST_LOCK);
+    let _reset = HostApiResetGuard;
+
+    static LOG_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static BOMBED_CFG_DIR: AtomicBool = AtomicBool::new(false);
+    static LONG_CFG_TMP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    static OVERSIZED_CFG_MODE: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn spy_log(_level: i32, _msg: IGStringRef) {
+        LOG_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe extern "C" fn bomb_get_config_dir(_buf: *mut u16, _len: i32) -> i32 {
+        BOMBED_CFG_DIR.store(true, Ordering::SeqCst);
+        0
+    }
+    unsafe extern "C" fn dynamic_get_config_dir(buf: *mut u16, len: i32) -> i32 {
+        if OVERSIZED_CFG_MODE.load(Ordering::SeqCst) {
+            return 40_000; // > MAX_CFG_DIR (32768)
+        }
+        let guard = LONG_CFG_TMP.lock().unwrap();
+        let Some(base) = guard.as_deref() else {
+            return 0;
+        };
+        let mut wide: Vec<u16> = base.encode_utf16().collect();
+        wide.push(0); // NUL terminator followed by >512 code units of padding to force buffer growth
+        wide.resize(600, b' ' as u16);
+        let needed = wide.len() as i32;
+        if !buf.is_null() && len >= needed {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
+        }
+        needed
+    }
+
+    unsafe {
+        // 1. Version / alignment / struct_size rejection
+        assert!(ig_plugin_get_api(0, test_host_api()).is_null());
+        assert!(ig_plugin_get_api(-1, test_host_api()).is_null());
+        assert!(ig_plugin_get_api(999_999, test_host_api()).is_null());
+        assert!(ig_plugin_get_api(2_000_000, test_host_api()).is_null());
+
+        let small_host = IGHostApi {
+            struct_size: 4,
+            abi_version: IG_PLUGIN_ABI_VERSION,
+            core: &TEST_HOST_CORE,
+        };
+        assert!(ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, &small_host).is_null());
+
+        let null_core_host = IGHostApi {
+            struct_size: size_of::<IGHostApi>() as i32,
+            abi_version: IG_PLUGIN_ABI_VERSION,
+            core: std::ptr::null(),
+        };
+        assert!(ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, &null_core_host).is_null());
+
+        // Unaligned IGHostApi pointer
+        let mut host_backing = [0u8; 64];
+        let unaligned_host = host_backing.as_mut_ptr().add(1) as *const IGHostApi;
+        assert!(ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, unaligned_host).is_null());
+
+        // 2. Effective ABI < 1.3.0 must NOT call get_config_directory
+        BOMBED_CFG_DIR.store(false, Ordering::SeqCst);
+        let old_core = IGHostCoreApi {
+            log: Some(spy_log),
+            alloc: Some(stub_alloc),
+            free: Some(stub_free),
+            is_cancellation_requested: Some(stub_is_canceled),
+            get_config_directory: Some(bomb_get_config_dir),
+        };
+        let old_host = IGHostApi {
+            struct_size: size_of::<IGHostApi>() as i32,
+            abi_version: 1_002_000,
+            core: &old_core,
+        };
+        let plugin = &*ig_plugin_get_api(1_002_000, &old_host);
+        LOG_COUNT.store(0, Ordering::Relaxed);
+        assert_eq!((plugin.initialize.unwrap())(), status::OK);
+        assert!(LOG_COUNT.load(Ordering::Relaxed) >= 1);
+        (plugin.shutdown.unwrap())();
+
+        let mut codec_ptr: *mut IGCodecApi = std::ptr::null_mut();
+        assert_eq!((plugin.get_codec.unwrap())(0, &mut codec_ptr), status::OK);
+        let codec = &*codec_ptr;
+        assert!(!BOMBED_CFG_DIR.load(Ordering::SeqCst));
+
+        // Null output pointers
+        assert_eq!((plugin.get_codec.unwrap())(0, std::ptr::null_mut()), status::INVALID_ARG);
+        assert_eq!((codec.get_capability.unwrap())(std::ptr::null_mut()), status::INVALID_ARG);
+        let _dummy_cap: *mut IGCodecCapability = std::ptr::null_mut();
+        assert_eq!(
+            (codec.load_metadata.unwrap())(IGStringRef::default(), std::ptr::null_mut(), std::ptr::null_mut()),
+            status::INVALID_ARG
+        );
+        assert_eq!(
+            (codec.decode_static_raster.unwrap())(
+                IGStringRef::default(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            status::INVALID_ARG
+        );
+
+        // IGStringRef boundary hardening
+        assert_eq!(
+            (codec.can_handle_extension.unwrap())(IGStringRef {
+                data: std::ptr::null(),
+                length: 4
+            }),
+            0
+        );
+        assert_eq!(
+            (codec.can_handle_extension.unwrap())(IGStringRef {
+                data: [b'.' as u16].as_ptr(),
+                length: -1
+            }),
+            0
+        );
+        assert_eq!(
+            (codec.can_handle_extension.unwrap())(IGStringRef {
+                data: [b'.' as u16].as_ptr(),
+                length: 70_000
+            }),
+            0
+        );
+        // Unaligned u16 buffer for ".dds"
+        let mut raw_ext = [0u8; 16];
+        let ext_bytes: [u16; 4] = [b'.' as u16, b'd' as u16, b'd' as u16, b's' as u16];
+        std::ptr::copy_nonoverlapping(ext_bytes.as_ptr() as *const u8, raw_ext.as_mut_ptr().add(1), 8);
+        assert_eq!(
+            (codec.can_handle_extension.unwrap())(IGStringRef {
+                data: raw_ext.as_ptr().add(1) as *const u16,
+                length: 4
+            }),
+            1
+        );
+        // Interior NUL rejected
+        let interior_nul = [b'C' as u16, 0, b'a' as u16];
+        let mut info: IGImageInfo = std::mem::zeroed();
+        assert_eq!(
+            (codec.load_metadata.unwrap())(make_str_ref(&interior_nul), &mut info, std::ptr::null_mut()),
+            status::INVALID_ARG
+        );
+
+        // 3. Dynamic >512 config dir growth + NUL truncation + oversized cap
+        let cfg_tmp = TempDir::new("dyn_cfg_dir");
+        let plugin_dir = cfg_tmp.join("_plugins").join("Plugin_RustyDds");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("dds_encoder.ini"),
+            "format = bc5\ncontainer = dx10\nmipmaps = none\nshow_dialog = false\n",
+        )
+        .unwrap();
+        *LONG_CFG_TMP.lock().unwrap() = Some(cfg_tmp.path.to_string_lossy().into_owned());
+        OVERSIZED_CFG_MODE.store(false, Ordering::SeqCst);
+
+        let dyn_core = IGHostCoreApi {
+            log: Some(spy_log),
+            alloc: Some(stub_alloc),
+            free: Some(stub_free),
+            is_cancellation_requested: Some(stub_is_canceled),
+            get_config_directory: Some(dynamic_get_config_dir),
+        };
+        let dyn_host = IGHostApi {
+            struct_size: size_of::<IGHostApi>() as i32,
+            abi_version: IG_PLUGIN_ABI_VERSION,
+            core: &dyn_core,
+        };
+        let plugin2 = &*ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, &dyn_host);
+        let mut codec2: *mut IGCodecApi = std::ptr::null_mut();
+        assert_eq!((plugin2.get_codec.unwrap())(0, &mut codec2), status::OK);
+
+        let out_file = cfg_tmp.join("dyn_bc5.dds");
+        let out_w = to_utf16(out_file.to_str().unwrap());
+        let pixels = [20u8, 40, 60, 255].repeat(8 * 8);
+        let buf = IGPixelBuffer {
+            data: pixels.as_ptr().cast_mut(),
+            width: 8,
+            height: 8,
+            stride: 32,
+            pixel_format: pixel_format::BGRA8_UNORM,
+            release_context: std::ptr::null_mut(),
+        };
+
+        // Bad IGEncodeOptions struct_size / alignment
+        for bad_sz in [-1i32, 0, 3] {
+            let bad_opts = IGEncodeOptions {
+                struct_size: bad_sz,
+                ..Default::default()
+            };
+            assert_eq!(
+                ((*codec2).encode_static_raster.unwrap())(
+                    make_str_ref(&out_w),
+                    &buf,
+                    &bad_opts,
+                    std::ptr::null_mut()
+                ),
+                status::INVALID_ARG
+            );
+        }
+        let mut opts_raw = [0u8; 64];
+        let unaligned_opts = opts_raw.as_mut_ptr().add(1) as *const IGEncodeOptions;
+        assert_eq!(
+            ((*codec2).encode_static_raster.unwrap())(
+                make_str_ref(&out_w),
+                &buf,
+                unaligned_opts,
+                std::ptr::null_mut()
+            ),
+            status::INVALID_ARG
+        );
+
+        // Minimal valid 4-byte IGEncodeOptions (struct_size = 4) defaults quality/preserve_alpha safely
+        let min_opts = IGEncodeOptions {
+            struct_size: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            ((*codec2).encode_static_raster.unwrap())(
+                make_str_ref(&out_w),
+                &buf,
+                &min_opts,
+                std::ptr::null_mut()
+            ),
+            status::OK
+        );
+
+        // Valid encode picks up BC5 from >512-padded NUL-terminated config dir
+        let ok_opts = IGEncodeOptions::default();
+        assert_eq!(
+            ((*codec2).encode_static_raster.unwrap())(
+                make_str_ref(&out_w),
+                &buf,
+                &ok_opts,
+                std::ptr::null_mut()
+            ),
+            status::OK
+        );
+        let out_dds = Dds::read(&mut std::fs::read(&out_file).unwrap().as_slice()).unwrap();
+        assert_eq!(out_dds.get_dxgi_format(), Some(DxgiFormat::BC5_UNorm));
+        assert_eq!(out_dds.get_num_mipmap_levels(), 1);
+
+        // Oversized config dir length (>32768) does not panic or loop; host falls back cleanly
+        OVERSIZED_CFG_MODE.store(true, Ordering::SeqCst);
+        let canceled = AtomicBool::new(true);
+        assert_eq!(
+            ((*codec2).encode_static_raster.unwrap())(
+                make_str_ref(&out_w),
+                &buf,
+                &ok_opts,
+                (&canceled as *const AtomicBool).cast_mut().cast(),
+            ),
+            status::CANCELED
+        );
+    }
+}
+
+#[test]
+fn decode_hardening_metadata_context_errors_and_formats() {
+    use ig_rusty_dds::abi::{status, IGCodecApi, IGImageInfo, IGPixelBuffer, IG_PLUGIN_ABI_VERSION};
+
+    let _host_guard = lock_unpoisoned(&HOST_CORE_TEST_LOCK);
+    let tmp = TempDir::new("decode_hardening");
+
+    let host = test_host_api();
+    let plugin = unsafe { &*ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, host) };
+    let mut codec_ptr: *mut IGCodecApi = std::ptr::null_mut();
+    assert_eq!(unsafe { (plugin.get_codec.unwrap())(0, &mut codec_ptr) }, status::OK);
+    let codec = unsafe { &*codec_ptr };
+    let free_buf = codec.free_pixel_buffer.unwrap();
+
+    // 1. Legacy D3D9 DXT1/DXT3/DXT5 must report color_space == 0 (never falsely sRGB);
+    // note BC1/DXT1 reports has_alpha=1 in metadata because BC1 supports 1-bit punch-through alpha.
+    let rgba = [120u8, 180, 60, 128].repeat(8 * 8);
+    for (name, fmt, is_transparent) in [
+        ("leg_dxt1.dds", FormatSetting::Dxt1, false),
+        ("leg_dxt3.dds", FormatSetting::Dxt3, true),
+        ("leg_dxt5.dds", FormatSetting::Dxt5, true),
+    ] {
+        let plan = resolve_encode_plan(
+            8,
+            8,
+            true,
+            100,
+            is_transparent,
+            None,
+            EncoderConfig {
+                format: fmt,
+                container: ContainerSetting::D3d9,
+                mipmaps: MipmapSetting::None,
+                ..EncoderConfig::default()
+            },
+        );
+        let (_, bytes) = encode_rgba_with_plan(&rgba, 8, 8, plan, &|| false).unwrap();
+        let p = tmp.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        let mut info: IGImageInfo = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { load_metadata_from_path(&p, &mut info, &|| false) },
+            status::OK
+        );
+        assert_eq!(info.color_space, 0, "{name} D3D9 must report linear/unspecified color_space 0");
+        assert_eq!(info.has_alpha, 1);
+
+        // Frame index validation & double free / forged release_context safety
+        let mut buf = IGPixelBuffer::default();
+        assert_eq!(
+            unsafe { decode_static_raster_from_path(&p, -1, &mut buf, &|| false) },
+            status::INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { decode_static_raster_from_path(&p, 1, &mut buf, &|| false) },
+            status::INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { decode_static_raster_from_path(&p, 0, &mut buf, &|| false) },
+            status::OK
+        );
+        let mut stack_copy = buf;
+        unsafe {
+            free_buf(&mut buf);
+            free_buf(&mut stack_copy);
+            let mut bogus = IGPixelBuffer {
+                release_context: 0xDEAD_BEEFusize as *mut c_void,
+                ..Default::default()
+            };
+            free_buf(&mut bogus);
+        }
+    }
+
+    // 2. Unsupported *_Typeless float formats consistently rejected in metadata & decode
+    for typeless_fmt in [
+        DxgiFormat::R32G32B32A32_Typeless as u32,
+        DxgiFormat::R32G32B32_Typeless as u32,
+        DxgiFormat::R16G16B16A16_Typeless as u32,
+        DxgiFormat::R32G32_Typeless as u32,
+        DxgiFormat::R32_Typeless as u32,
+    ] {
+        let p = tmp.join(&format!("typeless_{typeless_fmt}.dds"));
+        let bytes = build_raw_dds_bytes(4, 4, 1, 1, 0x4, b"DX10", 0, [0; 4], Some((typeless_fmt, 3, 0)), &[0u8; 256]);
+        std::fs::write(&p, bytes).unwrap();
+        let mut info: IGImageInfo = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { load_metadata_from_path(&p, &mut info, &|| false) },
+            status::UNSUPPORTED
+        );
+        let mut buf = IGPixelBuffer::default();
+        assert_eq!(
+            unsafe { decode_static_raster_from_path(&p, 0, &mut buf, &|| false) },
+            status::UNSUPPORTED
+        );
+    }
+
+    // 3. 3D volume DDS (depth > 1), huge width (>i32::MAX / >2GB), payloadless, truncated payload
+    let vol_p = tmp.join("vol3d.dds");
+    let vol_bytes = build_raw_dds_bytes(
+        4,
+        4,
+        4,
+        1,
+        0x41,
+        b"\0\0\0\0",
+        32,
+        [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000],
+        None,
+        &vec![0u8; 4 * 4 * 4 * 4],
+    );
+    std::fs::write(&vol_p, vol_bytes).unwrap();
+    let mut info: IGImageInfo = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { load_metadata_from_path(&vol_p, &mut info, &|| false) },
+        status::UNSUPPORTED
+    );
+
+    let huge_i32_p = tmp.join("huge_i32.dds");
+    let huge_i32_bytes = build_raw_dds_bytes(0x8000_0001, 4, 1, 1, 0x4, b"DXT1", 0, [0; 4], None, &[0u8; 16]);
+    std::fs::write(&huge_i32_p, huge_i32_bytes).unwrap();
+    assert_eq!(
+        unsafe { load_metadata_from_path(&huge_i32_p, &mut info, &|| false) },
+        status::DECODE_FAILED
+    );
+
+    let huge_oom_p = tmp.join("huge_oom.dds");
+    let huge_oom_bytes = build_raw_dds_bytes(65_536, 65_536, 1, 1, 0x4, b"DXT1", 0, [0; 4], None, &[0u8; 16]);
+    std::fs::write(&huge_oom_p, huge_oom_bytes).unwrap();
+    assert_eq!(
+        unsafe { load_metadata_from_path(&huge_oom_p, &mut info, &|| false) },
+        status::OUT_OF_MEMORY
+    );
+
+    let empty_payload_p = tmp.join("no_payload.dds");
+    let empty_payload_bytes = build_raw_dds_bytes(4, 4, 1, 1, 0x4, b"DXT1", 0, [0; 4], None, &[]);
+    std::fs::write(&empty_payload_p, empty_payload_bytes).unwrap();
+    assert_eq!(
+        unsafe { load_metadata_from_path(&empty_payload_p, &mut info, &|| false) },
+        status::DECODE_FAILED
+    );
+
+    let trunc_p = tmp.join("truncated.dds");
+    let trunc_bytes = build_raw_dds_bytes(16, 16, 1, 1, 0x4, b"DXT5", 0, [0; 4], None, &[0u8; 16]);
+    std::fs::write(&trunc_p, trunc_bytes).unwrap();
+    let mut trunc_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&trunc_p, 0, &mut trunc_buf, &|| false) },
+        status::DECODE_FAILED
+    );
+    assert!(trunc_buf.data.is_null());
+
+    // 4. Premultiplied DX10 + Legacy DXT2/DXT4 unpremultiplied, AlphaMode::Opaque forces alpha=255
+    let premul_p = tmp.join("premul_dx10.dds");
+    let premul_bytes = build_raw_dds_bytes(
+        1,
+        1,
+        1,
+        1,
+        0x4,
+        b"DX10",
+        0,
+        [0; 4],
+        Some((DxgiFormat::R8G8B8A8_UNorm as u32, 3, 2)), // AlphaMode::Premultiplied = 2
+        &[100, 50, 25, 128],
+    );
+    std::fs::write(&premul_p, premul_bytes).unwrap();
+    let mut premul_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&premul_p, 0, &mut premul_buf, &|| false) },
+        status::OK
+    );
+    unsafe {
+        let px = std::slice::from_raw_parts(premul_buf.data, 4);
+        assert!((px[0] as i32 - 199).abs() <= 2, "unpremul R got {}", px[0]);
+        assert!((px[1] as i32 - 100).abs() <= 2, "unpremul G got {}", px[1]);
+        assert!((px[2] as i32 - 50).abs() <= 2, "unpremul B got {}", px[2]);
+        assert_eq!(px[3], 128);
+        free_buf(&mut premul_buf);
+    }
+
+    // Legacy DXT4 (FourCC swapped from DXT5) unpremultiplies stored premultiplied RGB
+    let premul_src = [100u8, 60, 20, 128].repeat(4 * 4);
+    let dxt5_plan = resolve_encode_plan(
+        4,
+        4,
+        true,
+        100,
+        true,
+        None,
+        EncoderConfig {
+            format: FormatSetting::Dxt5,
+            container: ContainerSetting::D3d9,
+            mipmaps: MipmapSetting::None,
+            ..EncoderConfig::default()
+        },
+    );
+    let (_, mut dxt4_bytes) = encode_rgba_with_plan(&premul_src, 4, 4, dxt5_plan, &|| false).unwrap();
+    dxt4_bytes[84..88].copy_from_slice(b"DXT4");
+    let dxt4_p = tmp.join("legacy_dxt4.dds");
+    std::fs::write(&dxt4_p, &dxt4_bytes).unwrap();
+    let mut dxt4_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&dxt4_p, 0, &mut dxt4_buf, &|| false) },
+        status::OK
+    );
+    unsafe {
+        let px = std::slice::from_raw_parts(dxt4_buf.data, 4);
+        assert!(px[0] > 160, "DXT4 should unpremultiply R ~200, got {}", px[0]);
+        free_buf(&mut dxt4_buf);
+    }
+
+    let opaque_p = tmp.join("opaque_dx10.dds");
+    let opaque_bytes = build_raw_dds_bytes(
+        1,
+        1,
+        1,
+        1,
+        0x4,
+        b"DX10",
+        0,
+        [0; 4],
+        Some((DxgiFormat::R8G8B8A8_UNorm as u32, 3, 3)), // AlphaMode::Opaque = 3
+        &[40, 80, 120, 0],
+    );
+    std::fs::write(&opaque_p, opaque_bytes).unwrap();
+    let mut opaque_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&opaque_p, 0, &mut opaque_buf, &|| false) },
+        status::OK
+    );
+    unsafe {
+        let px = std::slice::from_raw_parts(opaque_buf.data, 4);
+        assert_eq!(px, &[40, 80, 120, 255]);
+        free_buf(&mut opaque_buf);
+    }
+
+    // 5. ATI1/ATI2, DX10 BGRA8/BGRX8, HDR R16G16B16A16_Float, and R8G8B8A8_SNorm
+    let ati1_p = tmp.join("ati1.dds");
+    std::fs::write(
+        &ati1_p,
+        build_raw_dds_bytes(4, 4, 1, 1, 0x4, b"ATI1", 0, [0; 4], None, &[0x80, 0x80, 0, 0, 0, 0, 0, 0]),
+    )
+    .unwrap();
+    let mut ati_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&ati1_p, 0, &mut ati_buf, &|| false) },
+        status::OK
+    );
+    unsafe {
+        let px = std::slice::from_raw_parts(ati_buf.data, 4);
+        assert_eq!(px[0], 0x80);
+        free_buf(&mut ati_buf);
+    }
+
+    let ati2_p = tmp.join("ati2.dds");
+    std::fs::write(
+        &ati2_p,
+        build_raw_dds_bytes(
+            4,
+            4,
+            1,
+            1,
+            0x4,
+            b"ATI2",
+            0,
+            [0; 4],
+            None,
+            &[
+                0x80, 0x80, 0, 0, 0, 0, 0, 0, // R
+                0x40, 0x40, 0, 0, 0, 0, 0, 0, // G
+            ],
+        ),
+    )
+    .unwrap();
+    let mut ati2_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&ati2_p, 0, &mut ati2_buf, &|| false) },
+        status::OK
+    );
+    unsafe {
+        let px = std::slice::from_raw_parts(ati2_buf.data, 4);
+        assert_eq!((px[0], px[1]), (0x80, 0x40));
+        free_buf(&mut ati2_buf);
+    }
+
+    let bgra_p = tmp.join("bgra8_dx10.dds");
+    std::fs::write(
+        &bgra_p,
+        build_raw_dds_bytes(
+            1,
+            1,
+            1,
+            1,
+            0x4,
+            b"DX10",
+            0,
+            [0; 4],
+            Some((DxgiFormat::B8G8R8A8_UNorm as u32, 3, 0)),
+            &[10, 20, 30, 128],
+        ),
+    )
+    .unwrap();
+    let mut bgra_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&bgra_p, 0, &mut bgra_buf, &|| false) },
+        status::OK
+    );
+    unsafe {
+        let px = std::slice::from_raw_parts(bgra_buf.data, 4);
+        assert_eq!(px, &[30, 20, 10, 128]);
+        free_buf(&mut bgra_buf);
+    }
+
+    // HDR R32G32B32A32_Float -> RGBA_FLOAT16
+    let hdr32_p = tmp.join("hdr_f32.dds");
+    let mut f32_payload = Vec::new();
+    for v in [2.0f32, 0.5, 1.0, 1.0] {
+        f32_payload.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(
+        &hdr32_p,
+        build_raw_dds_bytes(
+            1,
+            1,
+            1,
+            1,
+            0x4,
+            b"DX10",
+            0,
+            [0; 4],
+            Some((DxgiFormat::R32G32B32A32_Float as u32, 3, 0)),
+            &f32_payload,
+        ),
+    )
+    .unwrap();
+    let mut hdr32_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&hdr32_p, 0, &mut hdr32_buf, &|| false) },
+        status::OK
+    );
+    assert_eq!(hdr32_buf.pixel_format, pixel_format::RGBA_FLOAT16);
+    unsafe {
+        let ch = std::slice::from_raw_parts(hdr32_buf.data as *const u16, 4);
+        assert_eq!(ch[0], f32_to_f16_bits(2.0));
+        assert_eq!(ch[1], f32_to_f16_bits(0.5));
+        free_buf(&mut hdr32_buf);
+    }
+
+    let bgrx_p = tmp.join("bgrx8.dds");
+    std::fs::write(
+        &bgrx_p,
+        build_raw_dds_bytes(
+            1,
+            1,
+            1,
+            1,
+            0x4,
+            b"DX10",
+            0,
+            [0; 4],
+            Some((DxgiFormat::B8G8R8X8_UNorm as u32, 3, 0)),
+            &[10, 20, 30, 0],
+        ),
+    )
+    .unwrap();
+    let mut bgrx_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&bgrx_p, 0, &mut bgrx_buf, &|| false) },
+        status::OK
+    );
+    unsafe {
+        let px = std::slice::from_raw_parts(bgrx_buf.data, 4);
+        assert_eq!(px, &[30, 20, 10, 255]);
+        free_buf(&mut bgrx_buf);
+    }
+
+    let hdr_p = tmp.join("hdr_f16.dds");
+    let two_f16 = f32_to_f16_bits(2.0).to_le_bytes();
+    let one_f16 = f32_to_f16_bits(1.0).to_le_bytes();
+    let mut hdr_payload = Vec::new();
+    hdr_payload.extend_from_slice(&two_f16);
+    hdr_payload.extend_from_slice(&one_f16);
+    hdr_payload.extend_from_slice(&one_f16);
+    hdr_payload.extend_from_slice(&one_f16);
+    std::fs::write(
+        &hdr_p,
+        build_raw_dds_bytes(
+            1,
+            1,
+            1,
+            1,
+            0x4,
+            b"DX10",
+            0,
+            [0; 4],
+            Some((DxgiFormat::R16G16B16A16_Float as u32, 3, 0)),
+            &hdr_payload,
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { load_metadata_from_path(&hdr_p, &mut info, &|| false) },
+        status::OK
+    );
+    assert_eq!(info.pixel_format, pixel_format::RGBA_FLOAT16);
+    assert_eq!(info.color_space, 2);
+    let mut hdr_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&hdr_p, 0, &mut hdr_buf, &|| false) },
+        status::OK
+    );
+    assert_eq!(hdr_buf.pixel_format, pixel_format::RGBA_FLOAT16);
+    unsafe {
+        let ch = std::slice::from_raw_parts(hdr_buf.data as *const u16, 4);
+        assert_eq!(ch[0], f32_to_f16_bits(2.0));
+        free_buf(&mut hdr_buf);
+    }
+
+    // SNorm remaps [-1, 1] -> [0, 1]
+    let snorm_p = tmp.join("snorm.dds");
+    std::fs::write(
+        &snorm_p,
+        build_raw_dds_bytes(
+            1,
+            1,
+            1,
+            1,
+            0x4,
+            b"DX10",
+            0,
+            [0; 4],
+            Some((DxgiFormat::R8G8B8A8_SNorm as u32, 3, 0)),
+            &[0x81u8, 0x00, 0x7F, 0x7F], // -1.0, 0.0, +1.0, +1.0
+        ),
+    )
+    .unwrap();
+    let mut snorm_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&snorm_p, 0, &mut snorm_buf, &|| false) },
+        status::OK
+    );
+    unsafe {
+        let px = std::slice::from_raw_parts(snorm_buf.data, 4);
+        assert!(px[0] <= 2, "SNorm -1.0 -> ~0, got {}", px[0]);
+        assert!((px[1] as i32 - 128).abs() <= 2, "SNorm 0.0 -> ~128, got {}", px[1]);
+        assert!(px[2] >= 253, "SNorm +1.0 -> ~255, got {}", px[2]);
+        free_buf(&mut snorm_buf);
+    }
+
+    // Cancel zeroes output buffer
+    let mut cancel_buf = IGPixelBuffer {
+        width: 123,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe { decode_static_raster_from_path(&snorm_p, 0, &mut cancel_buf, &|| true) },
+        status::CANCELED
+    );
+    assert!(cancel_buf.data.is_null());
+    assert_eq!(cancel_buf.width, 0);
+}
+
+#[test]
+fn encode_and_config_hardening_dxt1_alpha_oom_atomic_and_bom() {
+    use ig_rusty_dds::abi::{status, IGPixelBuffer};
+
+    let tmp = TempDir::new("enc_cfg_hardening");
+
+    // 1. Transparent white [255,255,255,0] in DXT1 must encode opaque white, NOT punch-through black
+    let transparent_white = [255u8, 255, 255, 0].repeat(4 * 4);
+    let plan_dxt1 = resolve_encode_plan(
+        4,
+        4,
+        false,
+        100,
+        true,
+        None,
+        EncoderConfig {
+            format: FormatSetting::Dxt1,
+            container: ContainerSetting::D3d9,
+            mipmaps: MipmapSetting::None,
+            ..EncoderConfig::default()
+        },
+    );
+    let (dxt1_dds, _) = encode_rgba_with_plan(&transparent_white, 4, 4, plan_dxt1, &|| false).unwrap();
+    let decoded = decode_mip_rgba8(&dxt1_dds, 0).unwrap().0;
+    assert!(
+        decoded[0] >= 250 && decoded[1] >= 250 && decoded[2] >= 250 && decoded[3] == 255,
+        "DXT1 must not encode [255,255,255,0] as punch-through black; got {:?}",
+        &decoded[0..4]
+    );
+
+    // 2. Oversized 65536x65536 BGRA8 returns OUT_OF_MEMORY safely without slicing memory
+    let mut dummy = [0u8; 16];
+    let oom_buf = IGPixelBuffer {
+        data: dummy.as_mut_ptr(),
+        width: 65_536,
+        height: 65_536,
+        stride: 65_536 * 4,
+        pixel_format: pixel_format::BGRA8_UNORM,
+        release_context: std::ptr::null_mut(),
+    };
+    let oom_out = tmp.join("should_not_exist.dds");
+    let st_oom = unsafe {
+        encode_to_path_with_shift(
+            &oom_out,
+            &oom_buf,
+            std::ptr::null(),
+            EncoderConfig {
+                show_dialog: false,
+                ..EncoderConfig::default()
+            },
+            None,
+            &|| false,
+            false,
+        )
+    };
+    assert_eq!(st_oom, status::OUT_OF_MEMORY);
+    assert!(!oom_out.exists());
+
+    // 3. D3D9 + AlphaModeSetting::Premultiplied produces valid D3D9 header safely
+    let plan_d3d9_premul = resolve_encode_plan(
+        8,
+        8,
+        true,
+        100,
+        true,
+        None,
+        EncoderConfig {
+            format: FormatSetting::Dxt5,
+            container: ContainerSetting::D3d9,
+            alpha_mode: AlphaModeSetting::Premultiplied,
+            mipmaps: MipmapSetting::None,
+            ..EncoderConfig::default()
+        },
+    );
+    let semi = [120u8, 80, 40, 128].repeat(8 * 8);
+    let (d3d9_dds, _) = encode_rgba_with_plan(&semi, 8, 8, plan_d3d9_premul, &|| false).unwrap();
+    assert!(d3d9_dds.header10.is_none());
+    assert_eq!(d3d9_dds.get_d3d_format(), Some(D3DFormat::DXT5));
+
+    // 4. Uncompressed D3D9 X8R8G8B8 reports AlphaMode::Opaque in inspect_source_dds
+    let x8_path = tmp.join("x8r8g8b8.dds");
+    let x8_bytes = build_raw_dds_bytes(
+        2,
+        2,
+        1,
+        1,
+        0x40, // DDPF_RGB without DDPF_ALPHAPIXELS
+        b"\0\0\0\0",
+        32,
+        [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0],
+        None,
+        &[0xFFu8; 2 * 2 * 4],
+    );
+    std::fs::write(&x8_path, x8_bytes).unwrap();
+    let x8_meta = inspect_source_dds(&x8_path).expect("X8R8G8B8 should inspect");
+    assert_eq!(x8_meta.format, TargetFormat::Bgra8);
+    assert_eq!(x8_meta.container, ContainerKind::D3d9);
+    assert_eq!(x8_meta.alpha_mode, Some(AlphaMode::Opaque));
+
+    // 5. write_bytes_atomic overwrites cleanly and failed write preserves existing file
+    let atomic_target = tmp.join("atomic.dat");
+    write_bytes_atomic(&atomic_target, b"first").unwrap();
+    write_bytes_atomic(&atomic_target, b"second").unwrap();
+    assert_eq!(std::fs::read(&atomic_target).unwrap(), b"second");
+    let bad_dir = tmp.join("existing_dir");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    assert!(write_bytes_atomic(&bad_dir, b"nope").is_err());
+
+    // 6. UTF-8 BOM, UTF-16 LE BOM, UTF-16 BE BOM, and spaced/degenerate max mipmaps
+    let ini_txt = "format = bc7\nmipmaps = max 4\nshow_dialog = false\n";
+    let mut u8_bom = vec![0xEFu8, 0xBB, 0xBF];
+    u8_bom.extend_from_slice(ini_txt.as_bytes());
+    let mut u16_le = vec![0xFFu8, 0xFE];
+    for cu in ini_txt.encode_utf16() {
+        u16_le.extend_from_slice(&cu.to_le_bytes());
+    }
+    let mut u16_be = vec![0xFEu8, 0xFF];
+    for cu in ini_txt.encode_utf16() {
+        u16_be.extend_from_slice(&cu.to_be_bytes());
+    }
+
+    for (tag, raw) in [("u8bom", u8_bom), ("u16le", u16_le), ("u16be", u16_be)] {
+        let cfg_root = tmp.join(tag);
+        let pdir = cfg_root.join("_plugins").join("Plugin_RustyDds");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("dds_encoder.ini"), raw).unwrap();
+        let parsed = EncoderConfig::load_from_host_config_dir(Some(&cfg_root));
+        assert_eq!(parsed.format, FormatSetting::Bc7, "{tag}");
+        assert_eq!(parsed.mipmaps, MipmapSetting::Max(4), "{tag}");
+        assert!(!parsed.show_dialog, "{tag}");
+    }
+    assert_eq!(EncoderConfig::parse("mipmaps = max1\n").mipmaps, MipmapSetting::None);
+    assert_eq!(EncoderConfig::parse("mipmaps = max0\n").mipmaps, MipmapSetting::None);
+}
+
+#[test]
+fn theme_and_canvas_and_compact_layout_hardening() {
+    // 1. CSS hex RGBA alpha semantics & token-aware JSON parsing
+    assert_eq!(parse_css_hex_rgba("#00000000"), Some((RgbColor::new(0, 0, 0), 0)));
+    assert_eq!(
+        parse_css_hex_rgba("#ffffff18"),
+        Some((RgbColor::new(255, 255, 255), 0x18))
+    );
+    assert_eq!(
+        parse_css_hex_rgba("#122334dd"),
+        Some((RgbColor::new(0x12, 0x23, 0x34), 0xdd))
+    );
+
+    let json_alpha = r##"{"Colors":{"BgColor":"#122334dd","MenuBgColor":"#ffffff18","TextColor":"#00000000"}}"##;
+    let base_pal = build_palette(true, None, 12);
+    let themed = palette_from_igtheme(json_alpha, None, 12, true);
+    assert_eq!(themed.window_bg, RgbColor::new(0x12, 0x23, 0x34));
+    assert!(themed.card_bg.r > base_pal.card_bg.r && themed.card_bg.r < 120);
+    assert_eq!(themed.text_primary, base_pal.text_primary);
+
+    let json_zero_bg = r##"{"Colors":{"BgColor":"#00000000"}}"##;
+    let zero_themed = palette_from_igtheme(json_zero_bg, None, 12, true);
+    assert_eq!(zero_themed.window_bg, base_pal.window_bg);
+
+    let tricky_json = r##"{"Comment": "contains \"Text\": \"wrong\"", "Text": "ok\u0021", "Nested": {"IsDarkMode": true}}"##;
+    assert_eq!(parse_json_string_field(tricky_json, "Text").as_deref(), Some("ok!"));
+    assert_eq!(parse_json_bool_field(tricky_json, "IsDarkMode"), Some(true));
+
+    // 2. CanvasTarget out-of-bounds safety
+    let mut pixels = vec![0u32; 16 * 16];
+    let mut canvas = CanvasTarget {
+        pixels: &mut pixels,
+        width: 16,
+        height: 16,
+    };
+    canvas.fill_rect(Rect::new(-10, -10, 50, 50), RgbColor::new(10, 20, 30));
+    canvas.fill_rect(Rect::new(10, 10, i32::MAX, i32::MAX), RgbColor::new(40, 50, 60));
+    canvas.fill_rounded_rect(Rect::new(-5, 5, 40, 40), 6.0, RgbColor::new(70, 80, 90));
+    canvas.stroke_rounded_rect(Rect::new(8, 8, 30, 30), 6.0, 2.0, RgbColor::new(200, 210, 220));
+
+    // 3. Compact viewport stays inside bounds without overlap (870x630 @ 144 DPI = 580x420 DIP scaled 1.5x)
+    for (w, h, dpi) in [(580, 420, 96u32), (870, 630, 144)] {
+        let lay = DialogLayout::compute(w, h, dpi);
+        for rect in [
+            lay.left_pane,
+            lay.right_pane,
+            lay.footer,
+            lay.remember_check,
+            lay.reset_btn,
+            lay.save_btn,
+            lay.cancel_btn,
+            lay.preview_canvas,
+        ] {
+            assert!(rect.w > 0 && rect.h > 0, "collapsed rect in {w}x{h}@{dpi}: {rect:?}");
+            assert!(rect.x >= 0 && rect.y >= 0, "negative origin in {w}x{h}@{dpi}: {rect:?}");
+            assert!(
+                rect.x + rect.w <= w && rect.y + rect.h <= h,
+                "clipped rect in {w}x{h}@{dpi}: {rect:?}"
+            );
+        }
+    }
+
+    // 4. PreviewZoom::Fit box downsampling averages pixels cleanly instead of dropping rows/cols
+    let mut checker_4x4 = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4 {
+        for x in 0..4 {
+            let v = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+            checker_4x4.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let mut fb = vec![0u32; 2 * 2];
+    blend_preview_canvas(
+        &mut fb,
+        2,
+        2,
+        Rect::new(0, 0, 2, 2),
+        Some((&checker_4x4, 4, 4)),
+        &base_pal,
+        false,
+        PreviewZoom::Fit,
+        (0, 0),
+        PreviewChannelView::Rgba,
+        false,
+    );
+    let r = (fb[0] >> 16) & 0xFF;
+    assert!((100..=156).contains(&r), "Fit box downsample should average ~128 grey, got {r}");
+}
+
+#[cfg(windows)]
+#[test]
+fn dialog_live_ui_controls_dropdowns_hotkeys_and_bounds_persistence() {
+    let _dlg_guard = lock_unpoisoned(&DIALOG_TEST_LOCK);
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, IsWindowVisible, PostMessageW, WM_CLOSE, WM_LBUTTONDBLCLK,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    };
+
+    // Part A: Comprehensive controls + popup Esc / outside-click / kbd + ResetAuto + Bc7/Max4 + RememberSkip + Save
+    let cfg_dir = TempDir::new("live_ui_full");
+    let pdir = cfg_dir.join("_plugins").join("Plugin_RustyDds");
+    std::fs::create_dir_all(&pdir).unwrap();
+    // Off-screen saved bounds should be clamped cleanly onto visible monitor work area
+    let seeded_cfg = EncoderConfig {
+        dialog_bounds: Some(DialogBounds {
+            x: 99_999,
+            y: 99_999,
+            w: 920,
+            h: 640,
+        }),
+        ..EncoderConfig::default()
+    };
+    seeded_cfg
+        .save_to_host_config_dir(Some(&cfg_dir.path))
+        .unwrap();
+
+    let rgba = [90u8, 140, 220, 128].repeat(16 * 16);
+    let out_path = cfg_dir.join("full_controls_probe.dds");
+    let fallback_cancel = AtomicBool::new(false);
+
+    let outcome = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _cancel_guard = win_test_ui::CancelOnDrop(&fallback_cancel);
+            let main_hwnd =
+                win_test_ui::find_visible_dialog_by_title("Save DDS — full_controls_probe.dds");
+            if main_hwnd.is_null() {
+                fallback_cancel.store(true, Ordering::SeqCst);
+                return;
+            }
+
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            unsafe {
+                GetWindowRect(main_hwnd, &mut wr);
+            }
+            assert!(
+                wr.left < 20_000 && wr.top < 20_000,
+                "off-screen saved bounds must clamp onto visible monitor; got ({}, {})",
+                wr.left,
+                wr.top
+            );
+
+            let mut cr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let dpi = unsafe {
+                GetClientRect(main_hwnd, &mut cr);
+                GetDpiForWindow(main_hwnd).max(96)
+            };
+            let lay = DialogLayout::compute(cr.right, cr.bottom, dpi);
+            let pad = scale_dip(4, dpi);
+            let row_h = scale_dip(32, dpi);
+            let mut pr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+
+            let center = |r: Rect| (r.x + r.w / 2, r.y + r.h / 2);
+
+            // Default has_real_alpha -> DXT5, so Container & Alpha dropdowns are BOTH enabled.
+            let (cx, cy) = center(lay.container_box);
+            win_test_ui::click_client(main_hwnd, cx, cy);
+            let p_cont = win_test_ui::find_visible_popup_for_owner(main_hwnd);
+            assert!(!p_cont.is_null(), "Container popup should open for DXT5");
+            unsafe { GetWindowRect(p_cont, &mut pr) };
+            win_test_ui::click_client(p_cont, (pr.right - pr.left) / 2, pad + row_h + row_h / 2);
+            win_test_ui::sync_window(main_hwnd);
+
+            let (ax, ay) = center(lay.alpha_box);
+            win_test_ui::click_client(main_hwnd, ax, ay);
+            let p_alpha = win_test_ui::find_visible_popup_for_owner(main_hwnd);
+            assert!(!p_alpha.is_null(), "Alpha popup should open when alpha is enabled");
+            unsafe { GetWindowRect(p_alpha, &mut pr) };
+            win_test_ui::click_client(p_alpha, (pr.right - pr.left) / 2, pad + 2 * row_h + row_h / 2);
+            win_test_ui::sync_window(main_hwnd);
+
+            let (qx, qy) = center(lay.quality_box);
+            win_test_ui::click_client(main_hwnd, qx, qy);
+            let p_qual = win_test_ui::find_visible_popup_for_owner(main_hwnd);
+            assert!(!p_qual.is_null());
+            unsafe { GetWindowRect(p_qual, &mut pr) };
+            win_test_ui::click_client(p_qual, (pr.right - pr.left) / 2, pad + 2 * row_h + row_h / 2);
+            win_test_ui::sync_window(main_hwnd);
+
+            // sRGB checkbox toggle
+            let (sx, sy) = center(lay.srgb_check);
+            win_test_ui::click_client(main_hwnd, sx, sy);
+            win_test_ui::sync_window(main_hwnd);
+
+            // Popup Esc closes popup ONLY (main window remains visible!)
+            let (fx, fy) = center(lay.format_box);
+            win_test_ui::click_client(main_hwnd, fx, fy);
+            let p_esc = win_test_ui::find_visible_popup_for_owner(main_hwnd);
+            assert!(!p_esc.is_null());
+            win_test_ui::send_key(main_hwnd, VK_ESCAPE, 0);
+            assert!(
+                win_test_ui::wait_until_hidden(p_esc),
+                "VK_ESCAPE should close popup"
+            );
+            assert_ne!(unsafe { IsWindowVisible(main_hwnd) }, 0, "Esc on open popup must NOT close dialog");
+
+            // Clicking non-control empty client space (summary card) closes open popup cleanly
+            win_test_ui::click_client(main_hwnd, fx, fy);
+            let p_outside = win_test_ui::find_visible_popup_for_owner(main_hwnd);
+            assert!(!p_outside.is_null());
+            let (sumx, sumy) = center(lay.summary_card);
+            win_test_ui::click_client(main_hwnd, sumx, sumy);
+            assert!(
+                win_test_ui::wait_until_hidden(p_outside),
+                "clicking outside popup should close popup"
+            );
+
+            // Popup keyboard navigation: Down, Up, Space
+            win_test_ui::click_client(main_hwnd, fx, fy);
+            let p_kbd = win_test_ui::find_visible_popup_for_owner(main_hwnd);
+            assert!(!p_kbd.is_null());
+            win_test_ui::send_key(main_hwnd, VK_DOWN, 0);
+            win_test_ui::send_key(main_hwnd, VK_UP, 0);
+            win_test_ui::send_key(main_hwnd, VK_SPACE, 0);
+            assert!(
+                win_test_ui::wait_until_hidden(p_kbd),
+                "VK_SPACE on popup item should select & close popup"
+            );
+
+            // Repeat keys & arrow mip navigation & Tab
+            let rep = 1isize << 30;
+            win_test_ui::send_key(main_hwnd, b'A' as u16, rep);
+            win_test_ui::send_key(main_hwnd, b'O' as u16, rep);
+            win_test_ui::send_key(main_hwnd, b'Z' as u16, rep);
+            win_test_ui::send_key(main_hwnd, VK_RIGHT, 0);
+            win_test_ui::send_key(main_hwnd, VK_LEFT, 0);
+            win_test_ui::send_key(main_hwnd, VK_TAB, 0);
+
+            // Click Reset to Auto
+            let (rx, ry) = center(lay.reset_btn);
+            win_test_ui::click_client(main_hwnd, rx, ry);
+            win_test_ui::sync_window(main_hwnd);
+
+            // Select BC7 via popup (row 5), verify Container is now disabled (clicking it opens no popup)
+            win_test_ui::click_client(main_hwnd, fx, fy);
+            let p_bc7 = win_test_ui::find_visible_popup_for_owner(main_hwnd);
+            assert!(!p_bc7.is_null());
+            unsafe { GetWindowRect(p_bc7, &mut pr) };
+            win_test_ui::click_client(p_bc7, (pr.right - pr.left) / 2, pad + 5 * row_h + row_h / 2);
+            win_test_ui::sync_window(main_hwnd);
+
+            win_test_ui::click_client(main_hwnd, cx, cy);
+            win_test_ui::sync_window(main_hwnd);
+            assert_eq!(unsafe { IsWindowVisible(p_cont) }, 0, "Container dropdown must stay disabled for BC7");
+
+            // Select Mipmaps = Max(4) (row 2) and click Next/Prev mip, AlphaView, Compare, Checkerboard, Zoom, Drag
+            let (mx, my) = center(lay.mipmaps_box);
+            win_test_ui::click_client(main_hwnd, mx, my);
+            let p_mip = win_test_ui::find_visible_popup_for_owner(main_hwnd);
+            assert!(!p_mip.is_null());
+            unsafe { GetWindowRect(p_mip, &mut pr) };
+            win_test_ui::click_client(p_mip, (pr.right - pr.left) / 2, pad + 2 * row_h + row_h / 2);
+            win_test_ui::sync_window(main_hwnd);
+
+            for r in [
+                lay.next_mip_btn,
+                lay.prev_mip_btn,
+                lay.alpha_view_btn,
+                lay.compare_btn,
+                lay.checkerboard_btn,
+                lay.zoom_btn,
+                lay.zoom_btn,
+            ] {
+                let (bx, by) = center(r);
+                win_test_ui::click_client(main_hwnd, bx, by);
+            }
+            // Drag across preview_canvas at Zoom2x
+            let (px, py) = center(lay.preview_canvas);
+            unsafe {
+                let lp0 = (((py & 0xFFFF) << 16) | (px & 0xFFFF)) as isize;
+                let lp1 = ((((py + 12) & 0xFFFF) << 16) | ((px + 12) & 0xFFFF)) as isize;
+                PostMessageW(main_hwnd, WM_LBUTTONDOWN, 1, lp0);
+                PostMessageW(main_hwnd, WM_MOUSEMOVE, 1, lp1);
+                PostMessageW(main_hwnd, WM_LBUTTONUP, 0, lp1);
+            }
+            let (zx, zy) = center(lay.zoom_btn);
+            win_test_ui::click_client(main_hwnd, zx, zy); // back to Fit
+
+            // Check Remember & skip, then click Save
+            let (remx, remy) = center(lay.remember_check);
+            win_test_ui::click_client(main_hwnd, remx, remy);
+            let (savex, savey) = center(lay.save_btn);
+            win_test_ui::click_client(main_hwnd, savex, savey);
+        });
+
+        let input = DialogInput {
+            rgba: &rgba,
+            width: 16,
+            height: 16,
+            preserve_alpha: true,
+            has_real_alpha: true,
+            host_quality: 100,
+            source_meta: None,
+            dest_path: &out_path,
+            host_config_dir: Some(&cfg_dir.path),
+            initial_config: seeded_cfg,
+            is_canceled: &|| fallback_cancel.load(Ordering::Relaxed),
+        };
+        show_export_dialog(&input)
+    });
+
+    match outcome {
+        DialogOutcome::Save {
+            dds_bytes,
+            updated_config,
+        } => {
+            let cfg = updated_config.expect("Remember & skip checked must emit updated_config");
+            assert_eq!(cfg.format, FormatSetting::Bc7);
+            assert_eq!(cfg.mipmaps, MipmapSetting::Max(4));
+            assert!(!cfg.show_dialog);
+            let bounds = cfg.dialog_bounds.expect("bounds recorded");
+            assert!(bounds.x < 20_000 && bounds.y < 20_000);
+            let dds = Dds::read(&mut dds_bytes.as_slice()).unwrap();
+            assert_eq!(dds.get_dxgi_format(), Some(DxgiFormat::BC7_UNorm));
+            assert_eq!(dds.get_num_mipmap_levels(), 4);
+        }
+        other => panic!("expected Save outcome from full live UI test, got {other:?}"),
+    }
+
+    // Part B: Double-clicking Cancel button via WM_LBUTTONDBLCLK closes dialog WITHOUT WM_CLOSE fallback,
+    // and saves clamped bounds on Cancel; also verifies WM_CLOSE alone returns Canceled cleanly.
+    let out_cancel = cfg_dir.join("dblclk_cancel.dds");
+    let dblclk_closed = AtomicBool::new(false);
+    let cancel_outcome = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _cancel_guard = win_test_ui::CancelOnDrop(&fallback_cancel);
+            let main_hwnd =
+                win_test_ui::find_visible_dialog_by_title("Save DDS — dblclk_cancel.dds");
+            if main_hwnd.is_null() {
+                fallback_cancel.store(true, Ordering::SeqCst);
+                return;
+            }
+            let mut cr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let dpi = unsafe {
+                GetClientRect(main_hwnd, &mut cr);
+                GetDpiForWindow(main_hwnd).max(96)
+            };
+            let lay = DialogLayout::compute(cr.right, cr.bottom, dpi);
+            let cx = lay.cancel_btn.x + lay.cancel_btn.w / 2;
+            let cy = lay.cancel_btn.y + lay.cancel_btn.h / 2;
+            let lp = (((cy & 0xFFFF) << 16) | (cx & 0xFFFF)) as isize;
+            unsafe {
+                PostMessageW(main_hwnd, WM_LBUTTONDBLCLK, 1, lp);
+                PostMessageW(main_hwnd, WM_LBUTTONUP, 0, lp);
+                for _ in 0..40 {
+                    if windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(main_hwnd) == 0 {
+                        dblclk_closed.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+            fallback_cancel.store(true, Ordering::SeqCst);
+        });
+
+        let input = DialogInput {
+            rgba: &rgba,
+            width: 16,
+            height: 16,
+            preserve_alpha: true,
+            has_real_alpha: true,
+            host_quality: 100,
+            source_meta: None,
+            dest_path: &out_cancel,
+            host_config_dir: Some(&cfg_dir.path),
+            initial_config: EncoderConfig::default(),
+            is_canceled: &|| fallback_cancel.load(Ordering::Relaxed),
+        };
+        show_export_dialog(&input)
+    });
+    assert!(
+        dblclk_closed.load(Ordering::SeqCst),
+        "WM_LBUTTONDBLCLK over CancelBtn should close dialog cleanly"
+    );
+    assert!(matches!(cancel_outcome, DialogOutcome::Canceled));
+    let persisted = EncoderConfig::load_from_host_config_dir(Some(&cfg_dir.path));
+    let b = persisted.dialog_bounds.expect("cancel must persist clamped bounds");
+    assert!(b.x < 20_000 && b.y < 20_000);
+
+    // Part C: WM_CLOSE closes dialog cleanly as Canceled
+    let out_wm_close = cfg_dir.join("wm_close_probe.dds");
+    let wm_close_posted = AtomicBool::new(false);
+    let close_outcome = std::thread::scope(|s| {
+        s.spawn(|| {
+            let main_hwnd =
+                win_test_ui::find_visible_dialog_by_title("Save DDS — wm_close_probe.dds");
+            if !main_hwnd.is_null() {
+                unsafe {
+                    if PostMessageW(main_hwnd, WM_CLOSE, 0, 0) != 0 {
+                        wm_close_posted.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
+            fallback_cancel.store(true, Ordering::SeqCst);
+        });
+        let input = DialogInput {
+            rgba: &rgba,
+            width: 16,
+            height: 16,
+            preserve_alpha: true,
+            has_real_alpha: true,
+            host_quality: 100,
+            source_meta: None,
+            dest_path: &out_wm_close,
+            host_config_dir: None,
+            initial_config: EncoderConfig::default(),
+            is_canceled: &|| fallback_cancel.load(Ordering::Relaxed),
+        };
+        show_export_dialog(&input)
+    });
+    assert!(wm_close_posted.load(Ordering::SeqCst));
+    assert!(matches!(close_outcome, DialogOutcome::Canceled));
+}
+
+
+#[cfg(windows)]
+#[test]
+fn dialog_shift_override_opens_dialog_even_when_show_dialog_false() {
+    let _dlg_guard = lock_unpoisoned(&DIALOG_TEST_LOCK);
+    use ig_rusty_dds::abi::{status, IGPixelBuffer};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+    let tmp = TempDir::new("shift_override");
+    let out_path = tmp.join("shift_probe.dds");
+    let bgra = [50u8, 100, 150, 255].repeat(8 * 8);
+    let src_buf = IGPixelBuffer {
+        data: bgra.as_ptr().cast_mut(),
+        width: 8,
+        height: 8,
+        stride: 32,
+        pixel_format: pixel_format::BGRA8_UNORM,
+        release_context: std::ptr::null_mut(),
+    };
+    let cfg = EncoderConfig {
+        show_dialog: false,
+        ..EncoderConfig::default()
+    };
+
+    // With shift_held=true and show_dialog=false, the dialog MUST open (and respond to Escape).
+    let fallback_cancel = AtomicBool::new(false);
+    let saw_dialog = AtomicBool::new(false);
+    let st = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _cancel_guard = win_test_ui::CancelOnDrop(&fallback_cancel);
+            let hwnd = win_test_ui::find_visible_dialog_by_title("Save DDS — shift_probe.dds");
+            if !hwnd.is_null() {
+                saw_dialog.store(true, Ordering::SeqCst);
+                win_test_ui::send_key(hwnd, VK_ESCAPE, 0);
+            } else {
+                fallback_cancel.store(true, Ordering::SeqCst);
+            }
+        });
+
+        unsafe {
+            encode_to_path_with_shift(
+                &out_path,
+                &src_buf,
+                std::ptr::null(),
+                cfg,
+                Some(&tmp.path),
+                &|| fallback_cancel.load(Ordering::Relaxed),
+                true,
+            )
+        }
+    });
+
+    assert!(saw_dialog.load(Ordering::SeqCst), "shift_held=true must open dialog even when show_dialog=false");
+    assert_eq!(st, status::CANCELED);
+    assert!(!out_path.exists());
 }

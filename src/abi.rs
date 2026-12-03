@@ -1,6 +1,12 @@
 //! Canonical C ABI declarations matching `ImageGlass/SDK` `docs/ig_plugin_abi.h` (ABI 1.3.0).
 
 use std::ffi::c_void;
+#[cfg(windows)]
+use std::ffi::OsString;
+use std::mem::align_of;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 
 pub const IG_PLUGIN_ABI_VERSION: i32 = 1_003_000;
 pub const IG_PLUGIN_ABI_MAJOR: i32 = 1;
@@ -58,6 +64,8 @@ impl Default for IGStringRef {
 }
 
 impl IGStringRef {
+    const MAX_LEN: i32 = 65_536;
+
     /// Converts a `'static` UTF-16 slice (encoded via `utf16!` / `&[u16]`) to an `IGStringRef`.
     pub const fn from_static_utf16(slice: &'static [u16]) -> Self {
         Self {
@@ -66,17 +74,66 @@ impl IGStringRef {
         }
     }
 
+    /// Reads an `IGStringRef` into a UTF-16 vector (handling unaligned pointers, bounding
+    /// length, and stripping trailing NUL code units).
+    ///
+    /// # Safety
+    /// Caller must ensure `self.data` points to at least `self.length` readable `u16` code units
+    /// for the duration of the call when `self.length > 0`.
+    unsafe fn read_utf16_trimmed(self) -> Option<Vec<u16>> {
+        if self.data.is_null() || self.length <= 0 || self.length > Self::MAX_LEN {
+            return None;
+        }
+        let len = self.length as usize;
+        let mut units = Vec::new();
+        units.try_reserve_exact(len).ok()?;
+
+        if (self.data as usize).is_multiple_of(align_of::<u16>()) {
+            units.extend_from_slice(std::slice::from_raw_parts(self.data, len));
+        } else {
+            for idx in 0..len {
+                units.push(std::ptr::read_unaligned(self.data.add(idx)));
+            }
+        }
+
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        if units.is_empty() {
+            return None;
+        }
+        Some(units)
+    }
+
     /// Reads an `IGStringRef` passed by the host during a call into a Rust `String`.
     ///
     /// # Safety
     /// Caller must ensure `self.data` points to at least `self.length` valid `u16` code units
     /// for the duration of the call when `self.length > 0`.
     pub unsafe fn to_string_lossy(self) -> Option<String> {
-        if self.data.is_null() || self.length <= 0 {
+        let units = self.read_utf16_trimmed()?;
+        Some(String::from_utf16_lossy(&units))
+    }
+
+    /// Reads an `IGStringRef` as a filesystem `PathBuf`, rejecting interior NULs and preserving
+    /// raw UTF-16 code units on Windows.
+    ///
+    /// # Safety
+    /// Caller must ensure `self.data` points to at least `self.length` readable `u16` code units
+    /// for the duration of the call when `self.length > 0`.
+    pub unsafe fn to_path_buf(self) -> Option<PathBuf> {
+        let units = self.read_utf16_trimmed()?;
+        if units.contains(&0) {
             return None;
         }
-        let slice = std::slice::from_raw_parts(self.data, self.length as usize);
-        Some(String::from_utf16_lossy(slice))
+        #[cfg(windows)]
+        {
+            Some(PathBuf::from(OsString::from_wide(&units)))
+        }
+        #[cfg(not(windows))]
+        {
+            Some(PathBuf::from(String::from_utf16_lossy(&units)))
+        }
     }
 }
 

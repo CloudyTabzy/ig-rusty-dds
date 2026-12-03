@@ -2,9 +2,9 @@
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{Read, Write};
-use std::mem::offset_of;
-use std::path::Path;
+use std::io::Read;
+use std::mem::{align_of, offset_of};
+use std::path::{Path, PathBuf};
 
 use rusty_dds::{
     psnr_rgba8, AlphaMode, D3DFormat, Dds, DecodeContent, DecodeOptions, DxgiFormat, EncodeLayout,
@@ -136,7 +136,15 @@ pub struct EncodePlan {
 pub fn inspect_source_dds(path: &Path) -> Option<SourceDdsMetadata> {
     let mut file = File::open(path).ok()?;
     let mut buf = [0u8; 148];
-    let n = file.read(&mut buf).ok()?;
+    let mut n = 0usize;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(read_n) => n += read_n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
     if n < 128 || &buf[0..4] != b"DDS " {
         return None;
     }
@@ -189,7 +197,11 @@ pub fn inspect_source_dds(path: &Path) -> Option<SourceDdsMetadata> {
             container: ContainerKind::D3d9,
             has_mipmaps,
             is_srgb: false,
-            alpha_mode: None,
+            alpha_mode: if (pf_flags & 0x1) == 0 || a_mask == 0 {
+                Some(AlphaMode::Opaque)
+            } else {
+                None
+            },
         });
     }
 
@@ -205,7 +217,11 @@ pub fn inspect_source_dds(path: &Path) -> Option<SourceDdsMetadata> {
             container: ContainerKind::D3d9,
             has_mipmaps,
             is_srgb: false,
-            alpha_mode: None,
+            alpha_mode: if (pf_flags & 0x1) == 0 || a_mask == 0 {
+                Some(AlphaMode::Opaque)
+            } else {
+                None
+            },
         });
     }
 
@@ -292,15 +308,27 @@ fn dxgi_from_u32(raw: u32) -> Option<DxgiFormat> {
 
 /// Converts strided unpremultiplied `BGRA8` rows into tightly packed `RGBA8`
 /// and reports whether any pixel carries non-opaque alpha (`a < 255`).
+const MAX_ENCODE_DIMENSION: u32 = 32_768;
+const MAX_ENCODE_PIXELS: u64 = 1u64 << 29; // Cap below rusty_dds mips u32 multiplication overflow (~536 MP)
+
+fn validate_encode_dimensions(width: u32, height: u32) -> Result<(), IGStatus> {
+    if width == 0 || height == 0 {
+        return Err(status::INVALID_ARG);
+    }
+    let px = (width as u64).saturating_mul(height as u64);
+    if width > MAX_ENCODE_DIMENSION || height > MAX_ENCODE_DIMENSION || px > MAX_ENCODE_PIXELS {
+        return Err(status::OUT_OF_MEMORY);
+    }
+    Ok(())
+}
+
 pub fn bgra_to_rgba_packed_and_has_alpha(
     data: &[u8],
     width: u32,
     height: u32,
     stride: usize,
 ) -> Result<(Vec<u8>, bool), IGStatus> {
-    if width == 0 || height == 0 {
-        return Err(status::INVALID_ARG);
-    }
+    validate_encode_dimensions(width, height)?;
 
     let w = width as usize;
     let h = height as usize;
@@ -318,7 +346,10 @@ pub fn bgra_to_rgba_packed_and_has_alpha(
     }
 
     let out_len = row_bytes.checked_mul(h).ok_or(status::OUT_OF_MEMORY)?;
-    let mut rgba = vec![0u8; out_len];
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(out_len)
+        .map_err(|_| status::OUT_OF_MEMORY)?;
+    rgba.resize(out_len, 0);
     let mut has_alpha = false;
 
     for y in 0..h {
@@ -378,7 +409,7 @@ pub fn resolve_encode_plan(
         },
     };
 
-    let container = if !format.supports_d3d9() {
+    let mut container = if !format.supports_d3d9() {
         ContainerKind::Dx10
     } else {
         match config.container {
@@ -416,17 +447,7 @@ pub fn resolve_encode_plan(
     };
     let use_rdo = want_rdo && format.supports_rdo();
 
-    let is_srgb = if container == ContainerKind::Dx10 && format.supports_srgb() {
-        match config.color_space {
-            ColorSpaceSetting::Srgb => true,
-            ColorSpaceSetting::Linear => false,
-            ColorSpaceSetting::Auto => source_meta.is_some_and(|m| m.is_srgb),
-        }
-    } else {
-        false
-    };
-
-    let alpha_mode = if !format.supports_alpha() {
+    let mut alpha_mode = if !format.supports_alpha() {
         AlphaMode::Opaque
     } else {
         match config.alpha_mode {
@@ -443,6 +464,26 @@ pub fn resolve_encode_plan(
                 }
             }
         }
+    };
+
+    // Legacy D3D9 containers in this encoder do not emit DX10 AlphaMode metadata or DXT2/4;
+    // keep Premultiplied restricted to DX10 (promoting Container=Auto when requested).
+    if alpha_mode == AlphaMode::PreMultiplied && container == ContainerKind::D3d9 {
+        if config.container == ContainerSetting::Auto {
+            container = ContainerKind::Dx10;
+        } else {
+            alpha_mode = AlphaMode::Straight;
+        }
+    }
+
+    let is_srgb = if container == ContainerKind::Dx10 && format.supports_srgb() {
+        match config.color_space {
+            ColorSpaceSetting::Srgb => true,
+            ColorSpaceSetting::Linear => false,
+            ColorSpaceSetting::Auto => source_meta.is_some_and(|m| m.is_srgb),
+        }
+    } else {
+        false
     };
 
     EncodePlan {
@@ -467,29 +508,51 @@ pub struct EncodeInput<'a> {
     pub config: EncoderConfig,
 }
 
-fn prepare_rgba_for_plan<'a>(rgba: &'a [u8], plan: EncodePlan) -> Cow<'a, [u8]> {
+fn try_clone_rgba(rgba: &[u8]) -> Result<Vec<u8>, IGStatus> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(rgba.len())
+        .map_err(|_| status::OUT_OF_MEMORY)?;
+    out.extend_from_slice(rgba);
+    Ok(out)
+}
+
+fn prepare_rgba_for_plan<'a>(
+    rgba: &'a [u8],
+    plan: EncodePlan,
+) -> Result<Cow<'a, [u8]>, IGStatus> {
     if !plan.format.supports_alpha() {
-        return Cow::Borrowed(rgba);
-    }
-    match plan.alpha_mode {
-        AlphaMode::Opaque => {
-            let mut out = rgba.to_vec();
+        // Opaque DXT1 (BC1) in rusty_dds triggers 3-color punch-through mode on uniform white
+        // blocks and turns pixels with alpha < 128 into transparent black; normalize alpha to 255.
+        if plan.format == TargetFormat::Dxt1
+            && rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 255)
+        {
+            let mut out = try_clone_rgba(rgba)?;
             for px in out.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
-            Cow::Owned(out)
+            return Ok(Cow::Owned(out));
+        }
+        return Ok(Cow::Borrowed(rgba));
+    }
+    match plan.alpha_mode {
+        AlphaMode::Opaque => {
+            let mut out = try_clone_rgba(rgba)?;
+            for px in out.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            Ok(Cow::Owned(out))
         }
         AlphaMode::PreMultiplied => {
-            let mut out = rgba.to_vec();
+            let mut out = try_clone_rgba(rgba)?;
             for px in out.as_chunks_mut::<4>().0 {
                 let a = px[3] as u16;
                 px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
                 px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
                 px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
             }
-            Cow::Owned(out)
+            Ok(Cow::Owned(out))
         }
-        AlphaMode::Straight | AlphaMode::Unknown | AlphaMode::Custom => Cow::Borrowed(rgba),
+        AlphaMode::Straight | AlphaMode::Unknown | AlphaMode::Custom => Ok(Cow::Borrowed(rgba)),
     }
 }
 
@@ -503,8 +566,16 @@ pub fn encode_rgba_with_plan(
     if is_canceled() {
         return Err(status::CANCELED);
     }
+    validate_encode_dimensions(width, height)?;
+    let expected_rgba = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(status::OUT_OF_MEMORY)?;
+    if rgba.len() < expected_rgba {
+        return Err(status::INVALID_ARG);
+    }
 
-    let prepared = prepare_rgba_for_plan(rgba, plan);
+    let prepared = prepare_rgba_for_plan(rgba, plan)?;
 
     let mut layout = EncodeLayout::flat_2d(plan.format.to_decode_content(), width, height)
         .with_mips(plan.mipmap_levels)
@@ -560,7 +631,13 @@ pub fn encode_rgba_with_plan(
         }
     };
 
-    let mut out_bytes = Vec::with_capacity(148 + output_dds.data.len());
+    let mut out_bytes = Vec::new();
+    let cap = 148usize
+        .checked_add(output_dds.data.len())
+        .ok_or(status::OUT_OF_MEMORY)?;
+    out_bytes
+        .try_reserve_exact(cap)
+        .map_err(|_| status::OUT_OF_MEMORY)?;
     output_dds
         .write(&mut out_bytes)
         .map_err(|_| status::ENCODE_FAILED)?;
@@ -633,10 +710,12 @@ pub fn encode_bgra8_to_dds_bytes(
 struct ParsedEncodeOptions {
     quality: i32,
     preserve_alpha: bool,
-    source_path: Option<String>,
+    source_path: Option<PathBuf>,
 }
 
-unsafe fn parse_encode_options(options: *const IGEncodeOptions) -> ParsedEncodeOptions {
+unsafe fn parse_encode_options(
+    options: *const IGEncodeOptions,
+) -> Result<ParsedEncodeOptions, IGStatus> {
     let mut parsed = ParsedEncodeOptions {
         quality: 100,
         preserve_alpha: true,
@@ -644,10 +723,20 @@ unsafe fn parse_encode_options(options: *const IGEncodeOptions) -> ParsedEncodeO
     };
 
     if options.is_null() {
-        return parsed;
+        return Ok(parsed);
+    }
+    if !(options as usize).is_multiple_of(align_of::<IGEncodeOptions>()) {
+        return Err(status::INVALID_ARG);
     }
 
-    let size = (*options).struct_size as usize;
+    let raw_size = std::ptr::addr_of!((*options).struct_size).read();
+    let Ok(size) = usize::try_from(raw_size) else {
+        return Err(status::INVALID_ARG);
+    };
+    if size < std::mem::size_of::<i32>() {
+        return Err(status::INVALID_ARG);
+    }
+
     let quality_end = offset_of!(IGEncodeOptions, quality) + std::mem::size_of::<i32>();
     if size >= quality_end {
         parsed.quality = (*options).quality.clamp(1, 100);
@@ -662,10 +751,10 @@ unsafe fn parse_encode_options(options: *const IGEncodeOptions) -> ParsedEncodeO
     let source_path_end = offset_of!(IGEncodeOptions, source_file_path)
         + std::mem::size_of::<crate::abi::IGStringRef>();
     if size >= source_path_end {
-        parsed.source_path = (*options).source_file_path.to_string_lossy();
+        parsed.source_path = (*options).source_file_path.to_path_buf();
     }
 
-    parsed
+    Ok(parsed)
 }
 
 /// Encodes an ImageGlass `IGPixelBuffer` directly to `dest_path`.
@@ -680,6 +769,30 @@ pub unsafe fn encode_to_path(
     config: EncoderConfig,
     host_config_dir: Option<&Path>,
     is_canceled: &dyn Fn() -> bool,
+) -> IGStatus {
+    encode_to_path_with_shift(
+        dest_path,
+        source,
+        options,
+        config,
+        host_config_dir,
+        is_canceled,
+        is_shift_held(),
+    )
+}
+
+/// Testable seam for [`encode_to_path`] with explicit Shift-override flag.
+///
+/// # Safety
+/// Same invariants as [`encode_to_path`].
+pub unsafe fn encode_to_path_with_shift(
+    dest_path: &Path,
+    source: *const IGPixelBuffer,
+    options: *const IGEncodeOptions,
+    config: EncoderConfig,
+    host_config_dir: Option<&Path>,
+    is_canceled: &dyn Fn() -> bool,
+    shift_held: bool,
 ) -> IGStatus {
     if source.is_null() {
         return status::INVALID_ARG;
@@ -700,6 +813,9 @@ pub unsafe fn encode_to_path(
 
     let width = buf.width as u32;
     let height = buf.height as u32;
+    if let Err(st) = validate_encode_dimensions(width, height) {
+        return st;
+    }
     let stride = buf.stride as usize;
     let Some(row_bytes) = (width as usize).checked_mul(4) else {
         return status::OUT_OF_MEMORY;
@@ -715,13 +831,16 @@ pub unsafe fn encode_to_path(
         return status::INVALID_ARG;
     };
 
+    let opts = match parse_encode_options(options) {
+        Ok(o) => o,
+        Err(st) => return st,
+    };
+
     let bgra = std::slice::from_raw_parts(buf.data, slice_len);
-    let opts = parse_encode_options(options);
 
     let source_meta = opts
         .source_path
         .as_deref()
-        .map(Path::new)
         .filter(|p| {
             p.extension()
                 .and_then(|e| e.to_str())
@@ -729,7 +848,7 @@ pub unsafe fn encode_to_path(
         })
         .and_then(inspect_source_dds);
 
-    let show_ui = config.show_dialog || is_shift_held();
+    let show_ui = config.show_dialog || shift_held;
 
     let dds_bytes = if show_ui {
         let (rgba, has_real_alpha) = match bgra_to_rgba_packed_and_has_alpha(bgra, width, height, stride) {
@@ -783,14 +902,7 @@ pub unsafe fn encode_to_path(
         return status::CANCELED;
     }
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(dest_path)?;
-        file.write_all(&dds_bytes)?;
-        file.flush()?;
-        Ok(())
-    })();
-
-    match write_res {
+    match crate::config::write_bytes_atomic(dest_path, &dds_bytes) {
         Ok(()) => status::OK,
         Err(_) => status::IO_ERROR,
     }
