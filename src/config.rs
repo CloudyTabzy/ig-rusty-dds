@@ -9,6 +9,8 @@ pub enum FormatSetting {
     Dxt1,
     Dxt3,
     Dxt5,
+    Bc4,
+    Bc5,
     Bc7,
     Rgba8,
     Bgra8,
@@ -21,6 +23,8 @@ impl FormatSetting {
             FormatSetting::Dxt1 => "dxt1",
             FormatSetting::Dxt3 => "dxt3",
             FormatSetting::Dxt5 => "dxt5",
+            FormatSetting::Bc4 => "bc4",
+            FormatSetting::Bc5 => "bc5",
             FormatSetting::Bc7 => "bc7",
             FormatSetting::Rgba8 => "rgba8",
             FormatSetting::Bgra8 => "bgra8",
@@ -51,15 +55,17 @@ pub enum MipmapSetting {
     #[default]
     Auto,
     Full,
+    Max(u32),
     None,
 }
 
 impl MipmapSetting {
-    pub const fn as_ini_str(self) -> &'static str {
+    pub fn as_ini_string(self) -> String {
         match self {
-            MipmapSetting::Auto => "auto",
-            MipmapSetting::Full => "full",
-            MipmapSetting::None => "none",
+            MipmapSetting::Auto => "auto".to_string(),
+            MipmapSetting::Full => "full".to_string(),
+            MipmapSetting::Max(n) => format!("max{}", n.clamp(2, 16)),
+            MipmapSetting::None => "none".to_string(),
         }
     }
 }
@@ -69,6 +75,7 @@ pub enum QualitySetting {
     #[default]
     Auto,
     Quality,
+    Rdo,
     Fast,
 }
 
@@ -77,8 +84,69 @@ impl QualitySetting {
         match self {
             QualitySetting::Auto => "auto",
             QualitySetting::Quality => "quality",
+            QualitySetting::Rdo => "rdo",
             QualitySetting::Fast => "fast",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorSpaceSetting {
+    #[default]
+    Auto,
+    Linear,
+    Srgb,
+}
+
+impl ColorSpaceSetting {
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            ColorSpaceSetting::Auto => "auto",
+            ColorSpaceSetting::Linear => "linear",
+            ColorSpaceSetting::Srgb => "srgb",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlphaModeSetting {
+    #[default]
+    Auto,
+    Straight,
+    Premultiplied,
+    Opaque,
+}
+
+impl AlphaModeSetting {
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            AlphaModeSetting::Auto => "auto",
+            AlphaModeSetting::Straight => "straight",
+            AlphaModeSetting::Premultiplied => "premultiplied",
+            AlphaModeSetting::Opaque => "opaque",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialogBounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl DialogBounds {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split(',').map(|s| s.trim().parse::<i32>().ok());
+        let x = parts.next()??;
+        let y = parts.next()??;
+        let w = parts.next()??;
+        let h = parts.next()??;
+        if parts.next().is_some() || w < 540 || h < 420 {
+            return None;
+        }
+        Some(Self { x, y, w, h })
     }
 }
 
@@ -88,7 +156,10 @@ pub struct EncoderConfig {
     pub container: ContainerSetting,
     pub mipmaps: MipmapSetting,
     pub quality: QualitySetting,
+    pub color_space: ColorSpaceSetting,
+    pub alpha_mode: AlphaModeSetting,
     pub show_dialog: bool,
+    pub dialog_bounds: Option<DialogBounds>,
 }
 
 impl Default for EncoderConfig {
@@ -98,7 +169,10 @@ impl Default for EncoderConfig {
             container: ContainerSetting::Auto,
             mipmaps: MipmapSetting::Auto,
             quality: QualitySetting::Auto,
+            color_space: ColorSpaceSetting::Auto,
+            alpha_mode: AlphaModeSetting::Auto,
             show_dialog: true,
+            dialog_bounds: None,
         }
     }
 }
@@ -134,6 +208,8 @@ impl EncoderConfig {
                         "dxt1" | "bc1" => FormatSetting::Dxt1,
                         "dxt3" | "bc2" => FormatSetting::Dxt3,
                         "dxt5" | "bc3" => FormatSetting::Dxt5,
+                        "bc4" | "ati1" => FormatSetting::Bc4,
+                        "bc5" | "ati2" => FormatSetting::Bc5,
                         "bc7" => FormatSetting::Bc7,
                         "rgba8" | "rgba" => FormatSetting::Rgba8,
                         "bgra8" | "bgra" | "a8r8g8b8" => FormatSetting::Bgra8,
@@ -151,17 +227,41 @@ impl EncoderConfig {
                 "mipmaps" | "mips" => {
                     cfg.mipmaps = match val.as_str() {
                         "auto" => MipmapSetting::Auto,
-                        "full" | "true" | "yes" | "1" => MipmapSetting::Full,
-                        "none" | "false" | "no" | "0" => MipmapSetting::None,
-                        _ => cfg.mipmaps,
+                        "full" | "true" | "yes" => MipmapSetting::Full,
+                        "none" | "false" | "no" | "0" | "1" => MipmapSetting::None,
+                        other => {
+                            let stripped = other.strip_prefix("max").unwrap_or(other);
+                            match stripped.parse::<u32>() {
+                                Ok(n) if (2..=16).contains(&n) => MipmapSetting::Max(n),
+                                _ => cfg.mipmaps,
+                            }
+                        }
                     };
                 }
                 "quality" => {
                     cfg.quality = match val.as_str() {
                         "auto" => QualitySetting::Auto,
                         "quality" | "high" => QualitySetting::Quality,
+                        "rdo" | "archive" => QualitySetting::Rdo,
                         "fast" | "quick" => QualitySetting::Fast,
                         _ => cfg.quality,
+                    };
+                }
+                "srgb" | "color_space" => {
+                    cfg.color_space = match val.as_str() {
+                        "auto" => ColorSpaceSetting::Auto,
+                        "linear" | "unorm" | "false" | "0" => ColorSpaceSetting::Linear,
+                        "srgb" | "true" | "1" => ColorSpaceSetting::Srgb,
+                        _ => cfg.color_space,
+                    };
+                }
+                "alpha" | "alpha_mode" => {
+                    cfg.alpha_mode = match val.as_str() {
+                        "auto" => AlphaModeSetting::Auto,
+                        "straight" => AlphaModeSetting::Straight,
+                        "premultiplied" | "premult" => AlphaModeSetting::Premultiplied,
+                        "opaque" | "drop" | "none" => AlphaModeSetting::Opaque,
+                        _ => cfg.alpha_mode,
                     };
                 }
                 "show_dialog" | "dialog" => {
@@ -171,6 +271,11 @@ impl EncoderConfig {
                         _ => cfg.show_dialog,
                     };
                 }
+                "bounds" | "dialog_bounds" => {
+                    if let Some(b) = DialogBounds::parse(&val) {
+                        cfg.dialog_bounds = Some(b);
+                    }
+                }
                 _ => {}
             }
         }
@@ -179,19 +284,27 @@ impl EncoderConfig {
     }
 
     pub fn to_ini_string(self) -> String {
-        format!(
+        let mut out = format!(
             "# Rusty DDS ImageGlass 10 plugin configuration\n\
              format = {}\n\
              container = {}\n\
              mipmaps = {}\n\
              quality = {}\n\
+             srgb = {}\n\
+             alpha = {}\n\
              show_dialog = {}\n",
             self.format.as_ini_str(),
             self.container.as_ini_str(),
-            self.mipmaps.as_ini_str(),
+            self.mipmaps.as_ini_string(),
             self.quality.as_ini_str(),
+            self.color_space.as_ini_str(),
+            self.alpha_mode.as_ini_str(),
             self.show_dialog
-        )
+        );
+        if let Some(b) = self.dialog_bounds {
+            out.push_str(&format!("bounds = {},{},{},{}\n", b.x, b.y, b.w, b.h));
+        }
+        out
     }
 
     pub fn plugin_ini_path(host_config_dir: &Path) -> PathBuf {
@@ -236,5 +349,17 @@ impl EncoderConfig {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(path, self.to_ini_string())
+    }
+
+    pub fn update_bounds_only_in_host_config_dir(
+        host_config_dir: Option<&Path>,
+        bounds: DialogBounds,
+    ) -> std::io::Result<()> {
+        let mut current = Self::load_from_host_config_dir(host_config_dir);
+        if current.dialog_bounds == Some(bounds) {
+            return Ok(());
+        }
+        current.dialog_bounds = Some(bounds);
+        current.save_to_host_config_dir(host_config_dir)
     }
 }

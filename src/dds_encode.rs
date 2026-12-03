@@ -1,18 +1,20 @@
 //! DDS encoding pipeline built on `rusty_dds`.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::mem::offset_of;
 use std::path::Path;
 
 use rusty_dds::{
-    D3DFormat, Dds, DecodeContent, DxgiFormat, EncodeLayout, EncodeQuality, NewD3dParams,
-    SubresourceId,
+    psnr_rgba8, AlphaMode, D3DFormat, Dds, DecodeContent, DecodeOptions, DxgiFormat, EncodeLayout,
+    EncodeQuality, NewD3dParams, Rdo, SingleChannel, SubresourceId,
 };
 
 use crate::abi::{pixel_format, status, IGEncodeOptions, IGPixelBuffer, IGStatus};
 use crate::config::{
-    ContainerSetting, EncoderConfig, FormatSetting, MipmapSetting, QualitySetting,
+    AlphaModeSetting, ColorSpaceSetting, ContainerSetting, EncoderConfig, FormatSetting,
+    MipmapSetting, QualitySetting,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,17 +22,59 @@ pub enum TargetFormat {
     Dxt1,
     Dxt3,
     Dxt5,
+    Bc4,
+    Bc5,
     Bc7,
     Rgba8,
     Bgra8,
 }
 
 impl TargetFormat {
+    pub const fn supports_d3d9(self) -> bool {
+        matches!(
+            self,
+            TargetFormat::Dxt1
+                | TargetFormat::Dxt3
+                | TargetFormat::Dxt5
+                | TargetFormat::Rgba8
+                | TargetFormat::Bgra8
+        )
+    }
+
+    pub const fn supports_srgb(self) -> bool {
+        matches!(
+            self,
+            TargetFormat::Dxt1
+                | TargetFormat::Dxt3
+                | TargetFormat::Dxt5
+                | TargetFormat::Bc7
+                | TargetFormat::Rgba8
+                | TargetFormat::Bgra8
+        )
+    }
+
+    pub const fn supports_alpha(self) -> bool {
+        matches!(
+            self,
+            TargetFormat::Dxt3
+                | TargetFormat::Dxt5
+                | TargetFormat::Bc7
+                | TargetFormat::Rgba8
+                | TargetFormat::Bgra8
+        )
+    }
+
+    pub const fn supports_rdo(self) -> bool {
+        matches!(self, TargetFormat::Dxt1 | TargetFormat::Bc7)
+    }
+
     fn to_decode_content(self) -> DecodeContent {
         match self {
             TargetFormat::Dxt1 => DecodeContent::Bc1,
             TargetFormat::Dxt3 => DecodeContent::Bc2,
             TargetFormat::Dxt5 => DecodeContent::Bc3,
+            TargetFormat::Bc4 => DecodeContent::Bc4UNorm,
+            TargetFormat::Bc5 => DecodeContent::Bc5UNorm,
             TargetFormat::Bc7 => DecodeContent::Bc7,
             TargetFormat::Rgba8 => DecodeContent::Rgba8,
             TargetFormat::Bgra8 => DecodeContent::Bgra8,
@@ -44,7 +88,19 @@ impl TargetFormat {
             TargetFormat::Dxt5 => Some(D3DFormat::DXT5),
             TargetFormat::Bgra8 => Some(D3DFormat::A8R8G8B8),
             TargetFormat::Rgba8 => Some(D3DFormat::A8B8G8R8),
-            TargetFormat::Bc7 => None,
+            TargetFormat::Bc4 | TargetFormat::Bc5 | TargetFormat::Bc7 => None,
+        }
+    }
+
+    fn to_srgb_dxgi_format(self) -> Option<DxgiFormat> {
+        match self {
+            TargetFormat::Dxt1 => Some(DxgiFormat::BC1_UNorm_sRGB),
+            TargetFormat::Dxt3 => Some(DxgiFormat::BC2_UNorm_sRGB),
+            TargetFormat::Dxt5 => Some(DxgiFormat::BC3_UNorm_sRGB),
+            TargetFormat::Bc7 => Some(DxgiFormat::BC7_UNorm_sRGB),
+            TargetFormat::Rgba8 => Some(DxgiFormat::R8G8B8A8_UNorm_sRGB),
+            TargetFormat::Bgra8 => Some(DxgiFormat::B8G8R8A8_UNorm_sRGB),
+            TargetFormat::Bc4 | TargetFormat::Bc5 => None,
         }
     }
 }
@@ -60,6 +116,8 @@ pub struct SourceDdsMetadata {
     pub format: TargetFormat,
     pub container: ContainerKind,
     pub has_mipmaps: bool,
+    pub is_srgb: bool,
+    pub alpha_mode: Option<AlphaMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +126,13 @@ pub struct EncodePlan {
     pub container: ContainerKind,
     pub mipmap_levels: u32,
     pub quality: EncodeQuality,
+    pub use_rdo: bool,
+    pub is_srgb: bool,
+    pub alpha_mode: AlphaMode,
 }
 
 /// Reads up to 148 bytes of an existing `.dds` file to detect its compression format,
-/// header type (legacy D3D9 vs DX10), and whether it stores a mipmap chain.
+/// header type (legacy D3D9 vs DX10), sRGB transfer flag, alpha mode, and mipmap presence.
 pub fn inspect_source_dds(path: &Path) -> Option<SourceDdsMetadata> {
     let mut file = File::open(path).ok()?;
     let mut buf = [0u8; 148];
@@ -98,11 +159,20 @@ pub fn inspect_source_dds(path: &Path) -> Option<SourceDdsMetadata> {
                 return None;
             }
             let dxgi_raw = u32::from_le_bytes(buf[128..132].try_into().ok()?);
-            let format = map_dxgi_raw(dxgi_raw)?;
+            let (format, is_srgb) = map_dxgi_raw(dxgi_raw)?;
+            let alpha_raw = u32::from_le_bytes(buf[144..148].try_into().ok()?);
+            let alpha_mode = match alpha_raw {
+                1 => Some(AlphaMode::Straight),
+                2 => Some(AlphaMode::PreMultiplied),
+                3 => Some(AlphaMode::Opaque),
+                _ => None,
+            };
             return Some(SourceDdsMetadata {
                 format,
                 container: ContainerKind::Dx10,
                 has_mipmaps,
+                is_srgb,
+                alpha_mode,
             });
         }
 
@@ -110,12 +180,16 @@ pub fn inspect_source_dds(path: &Path) -> Option<SourceDdsMetadata> {
             b"DXT1" => TargetFormat::Dxt1,
             b"DXT2" | b"DXT3" => TargetFormat::Dxt3,
             b"DXT4" | b"DXT5" => TargetFormat::Dxt5,
+            b"ATI1" | b"BC4U" | b"BC4S" => TargetFormat::Bc4,
+            b"ATI2" | b"BC5U" | b"BC5S" => TargetFormat::Bc5,
             _ => return None,
         };
         return Some(SourceDdsMetadata {
             format,
             container: ContainerKind::D3d9,
             has_mipmaps,
+            is_srgb: false,
+            alpha_mode: None,
         });
     }
 
@@ -130,38 +204,57 @@ pub fn inspect_source_dds(path: &Path) -> Option<SourceDdsMetadata> {
             format,
             container: ContainerKind::D3d9,
             has_mipmaps,
+            is_srgb: false,
+            alpha_mode: None,
         });
     }
 
     None
 }
 
-fn map_dxgi_raw(raw: u32) -> Option<TargetFormat> {
+fn map_dxgi_raw(raw: u32) -> Option<(TargetFormat, bool)> {
     let fmt = dxgi_from_u32(raw)?;
-    match fmt {
+    let is_srgb = matches!(
+        fmt,
+        DxgiFormat::BC1_UNorm_sRGB
+            | DxgiFormat::BC2_UNorm_sRGB
+            | DxgiFormat::BC3_UNorm_sRGB
+            | DxgiFormat::BC7_UNorm_sRGB
+            | DxgiFormat::R8G8B8A8_UNorm_sRGB
+            | DxgiFormat::B8G8R8A8_UNorm_sRGB
+            | DxgiFormat::B8G8R8X8_UNorm_sRGB
+    );
+    let target = match fmt {
         DxgiFormat::BC1_Typeless | DxgiFormat::BC1_UNorm | DxgiFormat::BC1_UNorm_sRGB => {
-            Some(TargetFormat::Dxt1)
+            TargetFormat::Dxt1
         }
         DxgiFormat::BC2_Typeless | DxgiFormat::BC2_UNorm | DxgiFormat::BC2_UNorm_sRGB => {
-            Some(TargetFormat::Dxt3)
+            TargetFormat::Dxt3
         }
         DxgiFormat::BC3_Typeless | DxgiFormat::BC3_UNorm | DxgiFormat::BC3_UNorm_sRGB => {
-            Some(TargetFormat::Dxt5)
+            TargetFormat::Dxt5
+        }
+        DxgiFormat::BC4_Typeless | DxgiFormat::BC4_UNorm | DxgiFormat::BC4_SNorm => {
+            TargetFormat::Bc4
+        }
+        DxgiFormat::BC5_Typeless | DxgiFormat::BC5_UNorm | DxgiFormat::BC5_SNorm => {
+            TargetFormat::Bc5
         }
         DxgiFormat::BC7_Typeless | DxgiFormat::BC7_UNorm | DxgiFormat::BC7_UNorm_sRGB => {
-            Some(TargetFormat::Bc7)
+            TargetFormat::Bc7
         }
         DxgiFormat::R8G8B8A8_Typeless
         | DxgiFormat::R8G8B8A8_UNorm
-        | DxgiFormat::R8G8B8A8_UNorm_sRGB => Some(TargetFormat::Rgba8),
+        | DxgiFormat::R8G8B8A8_UNorm_sRGB => TargetFormat::Rgba8,
         DxgiFormat::B8G8R8A8_Typeless
         | DxgiFormat::B8G8R8A8_UNorm
         | DxgiFormat::B8G8R8A8_UNorm_sRGB
         | DxgiFormat::B8G8R8X8_Typeless
         | DxgiFormat::B8G8R8X8_UNorm
-        | DxgiFormat::B8G8R8X8_UNorm_sRGB => Some(TargetFormat::Bgra8),
-        _ => None,
-    }
+        | DxgiFormat::B8G8R8X8_UNorm_sRGB => TargetFormat::Bgra8,
+        _ => return None,
+    };
+    Some((target, is_srgb))
 }
 
 fn dxgi_from_u32(raw: u32) -> Option<DxgiFormat> {
@@ -178,6 +271,12 @@ fn dxgi_from_u32(raw: u32) -> Option<DxgiFormat> {
         76 => Some(DxgiFormat::BC3_Typeless),
         77 => Some(DxgiFormat::BC3_UNorm),
         78 => Some(DxgiFormat::BC3_UNorm_sRGB),
+        79 => Some(DxgiFormat::BC4_Typeless),
+        80 => Some(DxgiFormat::BC4_UNorm),
+        81 => Some(DxgiFormat::BC4_SNorm),
+        82 => Some(DxgiFormat::BC5_Typeless),
+        83 => Some(DxgiFormat::BC5_UNorm),
+        84 => Some(DxgiFormat::BC5_SNorm),
         87 => Some(DxgiFormat::B8G8R8A8_UNorm),
         88 => Some(DxgiFormat::B8G8R8X8_UNorm),
         90 => Some(DxgiFormat::B8G8R8A8_Typeless),
@@ -255,6 +354,8 @@ pub fn resolve_encode_plan(
         FormatSetting::Dxt1 => TargetFormat::Dxt1,
         FormatSetting::Dxt3 => TargetFormat::Dxt3,
         FormatSetting::Dxt5 => TargetFormat::Dxt5,
+        FormatSetting::Bc4 => TargetFormat::Bc4,
+        FormatSetting::Bc5 => TargetFormat::Bc5,
         FormatSetting::Bc7 => TargetFormat::Bc7,
         FormatSetting::Rgba8 => TargetFormat::Rgba8,
         FormatSetting::Bgra8 => TargetFormat::Bgra8,
@@ -277,7 +378,7 @@ pub fn resolve_encode_plan(
         },
     };
 
-    let container = if format == TargetFormat::Bc7 {
+    let container = if !format.supports_d3d9() {
         ContainerKind::Dx10
     } else {
         match config.container {
@@ -293,6 +394,7 @@ pub fn resolve_encode_plan(
     let full_mips = width.max(height).max(1).ilog2() + 1;
     let mipmap_levels = match config.mipmaps {
         MipmapSetting::Full => full_mips,
+        MipmapSetting::Max(cap) => full_mips.min(cap).max(1),
         MipmapSetting::None => 1,
         MipmapSetting::Auto => match source_meta {
             Some(meta) if !meta.has_mipmaps => 1,
@@ -300,14 +402,45 @@ pub fn resolve_encode_plan(
         },
     };
 
-    let quality = match config.quality {
-        QualitySetting::Quality => EncodeQuality::Quality,
-        QualitySetting::Fast => EncodeQuality::Fast,
+    let (quality, want_rdo) = match config.quality {
+        QualitySetting::Quality => (EncodeQuality::Quality, false),
+        QualitySetting::Rdo => (EncodeQuality::Quality, true),
+        QualitySetting::Fast => (EncodeQuality::Fast, false),
         QualitySetting::Auto => {
             if host_quality < 50 {
-                EncodeQuality::Fast
+                (EncodeQuality::Fast, false)
             } else {
-                EncodeQuality::Quality
+                (EncodeQuality::Quality, false)
+            }
+        }
+    };
+    let use_rdo = want_rdo && format.supports_rdo();
+
+    let is_srgb = if container == ContainerKind::Dx10 && format.supports_srgb() {
+        match config.color_space {
+            ColorSpaceSetting::Srgb => true,
+            ColorSpaceSetting::Linear => false,
+            ColorSpaceSetting::Auto => source_meta.is_some_and(|m| m.is_srgb),
+        }
+    } else {
+        false
+    };
+
+    let alpha_mode = if !format.supports_alpha() {
+        AlphaMode::Opaque
+    } else {
+        match config.alpha_mode {
+            AlphaModeSetting::Straight => AlphaMode::Straight,
+            AlphaModeSetting::Premultiplied => AlphaMode::PreMultiplied,
+            AlphaModeSetting::Opaque => AlphaMode::Opaque,
+            AlphaModeSetting::Auto => {
+                if !effective_alpha {
+                    AlphaMode::Opaque
+                } else {
+                    source_meta
+                        .and_then(|m| m.alpha_mode)
+                        .unwrap_or(AlphaMode::Straight)
+                }
             }
         }
     };
@@ -317,6 +450,9 @@ pub fn resolve_encode_plan(
         container,
         mipmap_levels,
         quality,
+        use_rdo,
+        is_srgb,
+        alpha_mode,
     }
 }
 
@@ -331,6 +467,32 @@ pub struct EncodeInput<'a> {
     pub config: EncoderConfig,
 }
 
+fn prepare_rgba_for_plan<'a>(rgba: &'a [u8], plan: EncodePlan) -> Cow<'a, [u8]> {
+    if !plan.format.supports_alpha() {
+        return Cow::Borrowed(rgba);
+    }
+    match plan.alpha_mode {
+        AlphaMode::Opaque => {
+            let mut out = rgba.to_vec();
+            for px in out.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            Cow::Owned(out)
+        }
+        AlphaMode::PreMultiplied => {
+            let mut out = rgba.to_vec();
+            for px in out.as_chunks_mut::<4>().0 {
+                let a = px[3] as u16;
+                px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+                px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+                px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+            }
+            Cow::Owned(out)
+        }
+        AlphaMode::Straight | AlphaMode::Unknown | AlphaMode::Custom => Cow::Borrowed(rgba),
+    }
+}
+
 pub fn encode_rgba_with_plan(
     rgba: &[u8],
     width: u32,
@@ -342,17 +504,40 @@ pub fn encode_rgba_with_plan(
         return Err(status::CANCELED);
     }
 
-    let layout = EncodeLayout::flat_2d(plan.format.to_decode_content(), width, height)
+    let prepared = prepare_rgba_for_plan(rgba, plan);
+
+    let mut layout = EncodeLayout::flat_2d(plan.format.to_decode_content(), width, height)
         .with_mips(plan.mipmap_levels)
         .with_quality(plan.quality);
+    if plan.use_rdo {
+        let lambda = match plan.format {
+            TargetFormat::Dxt1 => 25.0,
+            TargetFormat::Bc7 => 4.0,
+            _ => 0.0,
+        };
+        if lambda > 0.0 {
+            layout = layout.with_rdo(Rdo::lambda(lambda));
+        }
+    }
 
-    let encoded_dxgi = Dds::encode_from_rgba8(rgba, layout).map_err(|_| status::ENCODE_FAILED)?;
+    let mut encoded_dxgi =
+        Dds::encode_from_rgba8(prepared.as_ref(), layout).map_err(|_| status::ENCODE_FAILED)?;
     if is_canceled() {
         return Err(status::CANCELED);
     }
 
     let output_dds = match plan.container {
-        ContainerKind::Dx10 => encoded_dxgi,
+        ContainerKind::Dx10 => {
+            if let Some(h10) = encoded_dxgi.header10.as_mut() {
+                h10.alpha_mode = plan.alpha_mode;
+                if plan.is_srgb {
+                    if let Some(srgb_fmt) = plan.format.to_srgb_dxgi_format() {
+                        h10.dxgi_format = srgb_fmt;
+                    }
+                }
+            }
+            encoded_dxgi
+        }
         ContainerKind::D3d9 => {
             let Some(d3d_fmt) = plan.format.to_d3d_format() else {
                 return Err(status::ENCODE_FAILED);
@@ -388,13 +573,32 @@ pub fn decode_mip_rgba8(dds: &Dds, mip_level: u32) -> Option<(Vec<u8>, u32, u32)
         return None;
     }
     let decoded = dds
-        .decode_rgba8(SubresourceId {
-            mip: mip_level,
-            layer: 0,
-            face: 0,
-        })
+        .decode_rgba8_with(
+            SubresourceId {
+                mip: mip_level,
+                layer: 0,
+                face: 0,
+            },
+            DecodeOptions::new().single_channel(SingleChannel::Grey),
+        )
         .ok()?;
     Some((decoded.pixels, decoded.width, decoded.height))
+}
+
+pub fn compute_mip0_psnr_db(orig_rgba: &[u8], mip0_rgba: &[u8]) -> Option<f64> {
+    psnr_rgba8(orig_rgba, mip0_rgba)
+}
+
+#[cfg(windows)]
+fn is_shift_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+    let state = unsafe { GetAsyncKeyState(VK_SHIFT as i32) as u16 };
+    (state & 0x8000) != 0
+}
+
+#[cfg(not(windows))]
+fn is_shift_held() -> bool {
+    false
 }
 
 pub fn encode_bgra8_to_dds_bytes(
@@ -525,7 +729,9 @@ pub unsafe fn encode_to_path(
         })
         .and_then(inspect_source_dds);
 
-    let dds_bytes = if config.show_dialog {
+    let show_ui = config.show_dialog || is_shift_held();
+
+    let dds_bytes = if show_ui {
         let (rgba, has_real_alpha) = match bgra_to_rgba_packed_and_has_alpha(bgra, width, height, stride) {
             Ok(v) => v,
             Err(err_status) => return err_status,

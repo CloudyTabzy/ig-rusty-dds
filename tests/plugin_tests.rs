@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ig_rusty_dds::abi::*;
 use ig_rusty_dds::config::*;
+use ig_rusty_dds::dds_decode::*;
 use ig_rusty_dds::dds_encode::*;
 use ig_rusty_dds::dialog::*;
 use ig_rusty_dds::theme::*;
 use ig_rusty_dds::ui_layout::*;
 use ig_rusty_dds::ig_plugin_get_api;
-use rusty_dds::{D3DFormat, Dds, DxgiFormat, SubresourceId};
+use rusty_dds::{AlphaMode, D3DFormat, Dds, DxgiFormat, SubresourceId};
 
 fn to_utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -148,13 +149,26 @@ fn entry_point_advertises_dds_encode_only_codec() {
 
         let cap = &*cap_ptr;
         assert_eq!(cap.struct_size, size_of::<IGCodecCapability>() as i32);
-        assert_eq!(cap.supports_static_raster_decoding, 0);
+        assert_eq!(cap.supports_metadata, 1);
+        assert_eq!(cap.supports_static_raster_decoding, 1);
         assert_eq!(cap.supports_animation_decoding, 0);
+        assert_eq!(cap.decode_extension_count, 1);
+        let dec_exts = std::slice::from_raw_parts(cap.decode_extensions, 1);
+        assert_eq!(ig_str_to_string(dec_exts[0]), ".dds");
         assert_eq!(cap.supports_static_raster_encoding, 1);
         assert_eq!(cap.supports_multi_frame_encoding, 0);
         assert_eq!(cap.encode_extension_count, 1);
         let exts = std::slice::from_raw_parts(cap.encode_extensions, 1);
         assert_eq!(ig_str_to_string(exts[0]), ".dds");
+
+        let can_sig = codec.can_handle_signature.expect("CanHandleSignature required");
+        assert_eq!(
+            can_sig([b'D', b'D', b'S', b' ', 0x7c, 0x00, 0x00, 0x00].as_ptr(), 8),
+            1
+        );
+        assert_eq!(can_sig(b"\x89PNG".as_ptr(), 4), 0);
+        assert_eq!(can_sig(b"DDS".as_ptr(), 3), 0);
+        assert_eq!(can_sig(std::ptr::null(), 4), 0);
 
         let can_ext = codec.can_handle_extension.expect("CanHandleExtension required");
         let dds_lower = to_utf16(".dds");
@@ -706,6 +720,9 @@ fn blend_preview_canvas_renders_alpha_over_checkerboard() {
         &pal,
         true,
         PreviewZoom::Fit,
+        (0, 0),
+        PreviewChannelView::Rgba,
+        false,
     );
 
     let p0 = fb[6 * canvas_w + 6];
@@ -744,13 +761,14 @@ fn ui_layout_hit_tests_remaining_controls_actual_zoom_and_summary() {
         None,
         EncoderConfig::default(),
     );
-    let summary = format_summary_lines(256, 128, true, plan, Some(21_844), Some(12));
+    let summary = format_summary_lines(256, 128, true, plan, Some(21_844), Some(12), Some(42.5));
     assert_eq!(summary.len(), 4);
     assert!(summary[0].contains("DXT5"));
     assert!(summary[1].contains("9 levels"));
     assert!(summary[3].contains("21.3 KB"));
+    assert!(summary[3].contains("42.5 dB"));
 
-    // PreviewZoom::Actual centers an oversized source crop cleanly without panicking
+    // PreviewZoom::Zoom1x centers an oversized source crop cleanly without panicking
     let pal = build_palette(false, None, 10);
     let mut fb = vec![0u32; 40 * 40];
     let big_rgba = [12u8, 34, 56, 255].repeat(64 * 64);
@@ -762,7 +780,10 @@ fn ui_layout_hit_tests_remaining_controls_actual_zoom_and_summary() {
         Some((&big_rgba, 64, 64)),
         &pal,
         false,
-        PreviewZoom::Actual,
+        PreviewZoom::Zoom1x,
+        (0, 0),
+        PreviewChannelView::Rgba,
+        false,
     );
     assert_eq!(fb[10 * 40 + 10], RgbColor::new(12, 34, 56).to_bgra_u32());
 }
@@ -800,4 +821,920 @@ fn dialog_window_opens_renders_and_cancels_cleanly() {
         matches!(outcome, DialogOutcome::Canceled),
         "expected Canceled after host cancel signal, got {outcome:?}"
     );
+}
+
+#[test]
+fn plugin_version_is_1_0_0_across_metadata() {
+    let host = test_host_api();
+    unsafe {
+        let plugin_api = ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, host);
+        assert!(!plugin_api.is_null());
+        let plugin = &*plugin_api;
+        assert_eq!(ig_str_to_string(plugin.info.version), "1.0.0");
+    }
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0");
+}
+
+#[test]
+fn config_parses_v1_formats_srgb_rdo_alpha_mips_and_bounds() {
+    let cfg = EncoderConfig::parse(
+        "format = bc5\n\
+         container = dx10\n\
+         mipmaps = max4\n\
+         quality = rdo\n\
+         srgb = srgb\n\
+         alpha = premultiplied\n\
+         show_dialog = false\n\
+         bounds = 120, 80, 1020, 700\n",
+    );
+    assert_eq!(cfg.format, FormatSetting::Bc5);
+    assert_eq!(cfg.container, ContainerSetting::Dx10);
+    assert_eq!(cfg.mipmaps, MipmapSetting::Max(4));
+    assert_eq!(cfg.quality, QualitySetting::Rdo);
+    assert_eq!(cfg.color_space, ColorSpaceSetting::Srgb);
+    assert_eq!(cfg.alpha_mode, AlphaModeSetting::Premultiplied);
+    assert!(!cfg.show_dialog);
+    assert_eq!(
+        cfg.dialog_bounds,
+        Some(DialogBounds {
+            x: 120,
+            y: 80,
+            w: 1020,
+            h: 700
+        })
+    );
+
+    let reparsed = EncoderConfig::parse(&cfg.to_ini_string());
+    assert_eq!(reparsed, cfg);
+
+    // Updating bounds alone preserves existing INI choices
+    let temp_root = std::env::temp_dir().join("ig_rusty_dds_bounds_only_test");
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let initial = EncoderConfig {
+        format: FormatSetting::Bc4,
+        ..EncoderConfig::default()
+    };
+    initial.save_to_host_config_dir(Some(&temp_root)).unwrap();
+    EncoderConfig::update_bounds_only_in_host_config_dir(
+        Some(&temp_root),
+        DialogBounds {
+            x: 50,
+            y: 60,
+            w: 980,
+            h: 660,
+        },
+    )
+    .unwrap();
+    let loaded = EncoderConfig::load_from_host_config_dir(Some(&temp_root));
+    assert_eq!(loaded.format, FormatSetting::Bc4);
+    assert!(loaded.show_dialog);
+    assert_eq!(
+        loaded.dialog_bounds,
+        Some(DialogBounds {
+            x: 50,
+            y: 60,
+            w: 980,
+            h: 660,
+        })
+    );
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn theme_loads_active_igtheme_json_from_host_config_dir() {
+    let temp_root = std::env::temp_dir().join("ig_rusty_dds_theme_json_test");
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let themes_dir = temp_root.join("_themes");
+    std::fs::create_dir_all(themes_dir.join("OceanDark")).unwrap();
+    std::fs::create_dir_all(themes_dir.join("PaperLight")).unwrap();
+
+    std::fs::write(
+        temp_root.join("igconfig.json"),
+        r#"{
+  "CheckerboardSize": 16,
+  "DarkTheme": "OceanDark",
+  "LightTheme": "PaperLight"
+}"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        themes_dir.join("OceanDark").join("igtheme.json"),
+        r##"{
+  "Settings": { "IsDarkMode": true },
+  "Colors": {
+    "BgColor": "#122334dd",
+    "TextColor": "#e1e8f0",
+    "MenuBgColor": "#1b2e42"
+  }
+}"##,
+    )
+    .unwrap();
+    std::fs::write(
+        themes_dir.join("PaperLight").join("igtheme.json"),
+        r##"{
+  "Settings": { "IsDarkMode": false },
+  "Colors": {
+    "BgColor": "#f9f8f4ff",
+    "TextColor": "#111",
+    "MenuBgColor": "#eceae2"
+  }
+}"##,
+    )
+    .unwrap();
+
+    let pal_dark = load_theme_with_system_mode(Some(&temp_root), true, Some(0xFFD4_7800));
+    assert!(pal_dark.is_dark);
+    assert_eq!(pal_dark.window_bg, RgbColor::new(0x12, 0x23, 0x34));
+    assert_eq!(pal_dark.card_bg, RgbColor::new(0x1B, 0x2E, 0x42));
+    assert_eq!(pal_dark.text_primary, RgbColor::new(0xE1, 0xE8, 0xF0));
+    assert_eq!(pal_dark.checkerboard_size, 16);
+
+    let pal_light = load_theme_with_system_mode(Some(&temp_root), false, Some(0xFFD4_7800));
+    assert!(!pal_light.is_dark);
+    assert_eq!(pal_light.window_bg, RgbColor::new(0xF9, 0xF8, 0xF4));
+    assert_eq!(pal_light.card_bg, RgbColor::new(0xEC, 0xEA, 0xE2));
+    assert_eq!(pal_light.text_primary, RgbColor::new(0x11, 0x11, 0x11));
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn encode_bc4_and_bc5_use_dx10_and_roundtrip_with_inspect_source_dds() {
+    let w = 16u32;
+    let h = 16u32;
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for i in 0..(w * h) as usize {
+        // BGRA pixel: R=200, G=120, B=40, A=255
+        bgra[i * 4] = 40;
+        bgra[i * 4 + 1] = 120;
+        bgra[i * 4 + 2] = 200;
+        bgra[i * 4 + 3] = 255;
+    }
+
+    for (fmt_cfg, expected_target, expected_dxgi) in [
+        (FormatSetting::Bc4, TargetFormat::Bc4, DxgiFormat::BC4_UNorm),
+        (FormatSetting::Bc5, TargetFormat::Bc5, DxgiFormat::BC5_UNorm),
+    ] {
+        let cfg = EncoderConfig {
+            format: fmt_cfg,
+            container: ContainerSetting::D3d9, // should lock to DX10 automatically
+            color_space: ColorSpaceSetting::Srgb, // BC4/BC5 have no sRGB DXGI variant
+            ..EncoderConfig::default()
+        };
+        let bytes = encode_bgra8_to_dds_bytes(
+            &EncodeInput {
+                bgra: &bgra,
+                width: w,
+                height: h,
+                stride: (w * 4) as usize,
+                preserve_alpha: false,
+                host_quality: 100,
+                source_meta: None,
+                config: cfg,
+            },
+            &|| false,
+        )
+        .expect("BC4/BC5 encode must succeed");
+
+        let dds = Dds::read(&mut bytes.as_slice()).unwrap();
+        assert_eq!(dds.get_dxgi_format(), Some(expected_dxgi));
+
+        let (m0, _, _) = decode_mip_rgba8(&dds, 0).unwrap();
+        if expected_target == TargetFormat::Bc4 {
+            // SingleChannel::Grey replicates Red into Green and Blue for intuitive previewing
+            assert_eq!(m0[0], m0[1]);
+            assert_eq!(m0[1], m0[2]);
+            assert!((m0[0] as i32 - 200).abs() <= 4);
+        } else {
+            assert!((m0[0] as i32 - 200).abs() <= 4);
+            assert!((m0[1] as i32 - 120).abs() <= 4);
+        }
+
+        let tmp = std::env::temp_dir().join(format!("ig_rusty_dds_{expected_dxgi:?}.dds"));
+        std::fs::write(&tmp, &bytes).unwrap();
+        let meta = inspect_source_dds(&tmp).expect("inspect BC4/BC5 DX10");
+        assert_eq!(meta.format, expected_target);
+        assert_eq!(meta.container, ContainerKind::Dx10);
+        assert!(!meta.is_srgb);
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[test]
+fn encode_dx10_srgb_preserves_and_overrides_dxgi_srgb_format() {
+    let rgba = vec![128u8; 8 * 8 * 4];
+    let srgb_cfg = EncoderConfig {
+        format: FormatSetting::Bc7,
+        container: ContainerSetting::Dx10,
+        color_space: ColorSpaceSetting::Srgb,
+        mipmaps: MipmapSetting::None,
+        ..EncoderConfig::default()
+    };
+    let plan = resolve_encode_plan(8, 8, true, 100, false, None, srgb_cfg);
+    assert!(plan.is_srgb);
+    let (_dds, srgb_bytes) = encode_rgba_with_plan(&rgba, 8, 8, plan, &|| false).unwrap();
+    let parsed_srgb = Dds::read(&mut srgb_bytes.as_slice()).unwrap();
+    assert_eq!(parsed_srgb.get_dxgi_format(), Some(DxgiFormat::BC7_UNorm_sRGB));
+
+    // Source metadata with sRGB auto-preserves sRGB when Auto is kept
+    let srgb_tmp = std::env::temp_dir().join("ig_rusty_dds_srgb_preserve.dds");
+    std::fs::write(&srgb_tmp, &srgb_bytes).unwrap();
+    let meta = inspect_source_dds(&srgb_tmp).unwrap();
+    assert!(meta.is_srgb);
+    let _ = std::fs::remove_file(&srgb_tmp);
+
+    let auto_plan = resolve_encode_plan(8, 8, true, 100, true, Some(meta), EncoderConfig::default());
+    assert_eq!(auto_plan.format, TargetFormat::Bc7);
+    assert!(auto_plan.is_srgb);
+
+    // D3D9 container forces is_srgb = false
+    let d3d9_srgb = EncoderConfig {
+        format: FormatSetting::Dxt1,
+        container: ContainerSetting::D3d9,
+        color_space: ColorSpaceSetting::Srgb,
+        ..EncoderConfig::default()
+    };
+    let d3d9_plan = resolve_encode_plan(8, 8, false, 100, false, None, d3d9_srgb);
+    assert!(!d3d9_plan.is_srgb);
+}
+
+#[test]
+fn encode_rdo_and_max_mip_cap_and_alpha_modes() {
+    let w = 64u32;
+    let h = 64u32;
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            bgra[idx] = ((x * 4) & 0xFF) as u8;     // B = vary
+            bgra[idx + 1] = ((y * 4) & 0xFF) as u8; // G = vary
+            bgra[idx + 2] = 200;                    // R = 200
+            bgra[idx + 3] = 128;                    // A = ~50%
+        }
+    }
+
+    // Max(3) clamps 64x64 (7 full levels) to 3, RDO + Premultiplied alpha
+    let cfg = EncoderConfig {
+        format: FormatSetting::Rgba8,
+        container: ContainerSetting::Dx10,
+        mipmaps: MipmapSetting::Max(3),
+        quality: QualitySetting::Rdo,
+        alpha_mode: AlphaModeSetting::Premultiplied,
+        ..EncoderConfig::default()
+    };
+    let plan = resolve_encode_plan(w, h, true, 100, true, None, cfg);
+    assert_eq!(plan.mipmap_levels, 3);
+    assert_eq!(plan.alpha_mode, AlphaMode::PreMultiplied);
+
+    let bytes = encode_bgra8_to_dds_bytes(
+        &EncodeInput {
+            bgra: &bgra,
+            width: w,
+            height: h,
+            stride: (w * 4) as usize,
+            preserve_alpha: true,
+            host_quality: 100,
+            source_meta: None,
+            config: cfg,
+        },
+        &|| false,
+    )
+    .unwrap();
+    let dds = Dds::read(&mut bytes.as_slice()).unwrap();
+    assert_eq!(dds.get_num_mipmap_levels(), 3);
+    assert_eq!(
+        dds.header10.as_ref().map(|h| h.alpha_mode),
+        Some(AlphaMode::PreMultiplied)
+    );
+    let (m0, _, _) = decode_mip_rgba8(&dds, 0).unwrap();
+    // R=200 premultiplied by A=128/255 => ~100
+    assert!((m0[0] as i32 - 100).abs() <= 1, "expected premult R~100, got {}", m0[0]);
+
+    // RDO on BC7 completes cleanly and encodes valid mip chain
+    let bc7_rdo = EncoderConfig {
+        format: FormatSetting::Bc7,
+        container: ContainerSetting::Dx10,
+        mipmaps: MipmapSetting::Max(2),
+        quality: QualitySetting::Rdo,
+        ..EncoderConfig::default()
+    };
+    let bc7_plan = resolve_encode_plan(w, h, true, 100, true, None, bc7_rdo);
+    assert!(bc7_plan.use_rdo);
+    let bc7_bytes = encode_bgra8_to_dds_bytes(
+        &EncodeInput {
+            bgra: &bgra,
+            width: w,
+            height: h,
+            stride: (w * 4) as usize,
+            preserve_alpha: true,
+            host_quality: 100,
+            source_meta: None,
+            config: bc7_rdo,
+        },
+        &|| false,
+    )
+    .unwrap();
+    let bc7_dds = Dds::read(&mut bc7_bytes.as_slice()).unwrap();
+    assert_eq!(bc7_dds.get_dxgi_format(), Some(DxgiFormat::BC7_UNorm));
+    assert_eq!(bc7_dds.get_num_mipmap_levels(), 2);
+
+    // Opaque alpha mode strips transparency
+    let opaque_cfg = EncoderConfig {
+        format: FormatSetting::Rgba8,
+        container: ContainerSetting::Dx10,
+        mipmaps: MipmapSetting::None,
+        alpha_mode: AlphaModeSetting::Opaque,
+        ..EncoderConfig::default()
+    };
+    let opaque_bytes = encode_bgra8_to_dds_bytes(
+        &EncodeInput {
+            bgra: &bgra,
+            width: w,
+            height: h,
+            stride: (w * 4) as usize,
+            preserve_alpha: true,
+            host_quality: 100,
+            source_meta: None,
+            config: opaque_cfg,
+        },
+        &|| false,
+    )
+    .unwrap();
+    let opaque_dds = Dds::read(&mut opaque_bytes.as_slice()).unwrap();
+    let (op0, _, _) = decode_mip_rgba8(&opaque_dds, 0).unwrap();
+    assert_eq!(op0[3], 255);
+}
+
+#[test]
+fn c_abi_decodes_ldr_srgb_bc4_cubemap_and_hdr_bc6h_and_frees_stack_copy() {
+    let host = test_host_api();
+    let plugin_api = unsafe { ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, host) };
+    let plugin = unsafe { &*plugin_api };
+    let mut codec_ptr: *mut IGCodecApi = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { (plugin.get_codec.unwrap())(0, &mut codec_ptr) },
+        status::OK
+    );
+    let codec = unsafe { &*codec_ptr };
+    let load_meta = codec.load_metadata.expect("load_metadata");
+    let decode = codec.decode_static_raster.expect("decode_static_raster");
+    let free_buf = codec.free_pixel_buffer.expect("free_pixel_buffer");
+
+    // 1. DX10 sRGB BC7 file -> metadata has sRGB color_space=1 and decode returns RGBA8_UNORM
+    let w = 8u32;
+    let h = 8u32;
+    let rgba = [30u8, 120, 210, 180].repeat((w * h) as usize);
+    let plan = resolve_encode_plan(
+        w,
+        h,
+        true,
+        100,
+        true,
+        None,
+        EncoderConfig {
+            format: FormatSetting::Bc7,
+            container: ContainerSetting::Dx10,
+            color_space: ColorSpaceSetting::Srgb,
+            mipmaps: MipmapSetting::None,
+            ..EncoderConfig::default()
+        },
+    );
+    let (_dds, bc7_bytes) = encode_rgba_with_plan(&rgba, w, h, plan, &|| false).unwrap();
+    let bc7_path = std::env::temp_dir().join("ig_rusty_dds_dec_bc7.dds");
+    std::fs::write(&bc7_path, &bc7_bytes).unwrap();
+    let bc7_w = to_utf16(bc7_path.to_str().unwrap());
+
+    unsafe {
+        let mut info: IGImageInfo = std::mem::zeroed();
+        assert_eq!(
+            load_meta(make_str_ref(&bc7_w), &mut info, std::ptr::null_mut()),
+            status::OK
+        );
+        assert_eq!((info.width, info.height), (8, 8));
+        assert_eq!(info.pixel_format, pixel_format::RGBA8_UNORM);
+        assert_eq!(info.has_alpha, 1);
+        assert_eq!(info.color_space, 1);
+        assert_eq!(info.frame_count, 1);
+
+        let mut buf = IGPixelBuffer::default();
+        assert_eq!(
+            decode(make_str_ref(&bc7_w), 0, &mut buf, std::ptr::null_mut()),
+            status::OK
+        );
+        assert_eq!(buf.width, 8);
+        assert_eq!(buf.height, 8);
+        assert_eq!(buf.stride, 32);
+        assert_eq!(buf.pixel_format, pixel_format::RGBA8_UNORM);
+        let px = std::slice::from_raw_parts(buf.data, (buf.stride * buf.height) as usize);
+        assert!((px[0] as i32 - 30).abs() <= 4);
+        assert!((px[1] as i32 - 120).abs() <= 4);
+        assert!((px[2] as i32 - 210).abs() <= 4);
+
+        // Pass a value copy of IGPixelBuffer just like ImageGlass.exe sub_14050ff90 does.
+        let mut copied = buf;
+        free_buf(&mut copied);
+        assert!(copied.data.is_null());
+    }
+    let _ = std::fs::remove_file(&bc7_path);
+
+    // 2. HDR BC6H_UF16 -> decodes as RGBA_FLOAT16 with linear color space
+    let hdr_f32: Vec<f32> = [2.5f32, 0.5, 0.0, 1.0].repeat(4 * 4);
+    let hdr_dds = Dds::encode_bc6h_uf16(&hdr_f32, 4, 4).unwrap();
+    let mut hdr_bytes = Vec::new();
+    hdr_dds.write(&mut hdr_bytes).unwrap();
+    let hdr_path = std::env::temp_dir().join("ig_rusty_dds_dec_bc6h.dds");
+    std::fs::write(&hdr_path, &hdr_bytes).unwrap();
+    let hdr_w = to_utf16(hdr_path.to_str().unwrap());
+
+    unsafe {
+        let mut info: IGImageInfo = std::mem::zeroed();
+        assert_eq!(
+            load_meta(make_str_ref(&hdr_w), &mut info, std::ptr::null_mut()),
+            status::OK
+        );
+        assert_eq!(info.pixel_format, pixel_format::RGBA_FLOAT16);
+        assert_eq!(info.color_space, 2);
+
+        let mut buf = IGPixelBuffer::default();
+        assert_eq!(
+            decode(make_str_ref(&hdr_w), 0, &mut buf, std::ptr::null_mut()),
+            status::OK
+        );
+        assert_eq!(buf.pixel_format, pixel_format::RGBA_FLOAT16);
+        assert_eq!(buf.stride, 4 * 8);
+        let raw = std::slice::from_raw_parts(buf.data, (buf.stride * buf.height) as usize);
+        let r_f16 = u16::from_le_bytes([raw[0], raw[1]]);
+        let decoded_ref = hdr_dds.decode_rgba_f32(SubresourceId::mip_layer(0, 0)).unwrap();
+        assert_eq!(r_f16, f32_to_f16_bits(decoded_ref.pixels[0]));
+        assert!((decoded_ref.pixels[0] - 2.5).abs() < 0.05);
+        free_buf(&mut buf);
+    }
+    let _ = std::fs::remove_file(&hdr_path);
+
+    // Lossless f32->f16 conversion checks (normal, negative, Inf, subnormal, NaN)
+    assert_eq!(f32_to_f16_bits(2.5), 0x4100);
+    assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+    assert_eq!(f32_to_f16_bits(70_000.0), 0x7C00);
+    assert_eq!(f32_to_f16_bits(6.1035156e-5), 0x0400); // smallest normal f16
+    assert_eq!(f32_to_f16_bits(3.0517578e-5), 0x0200); // subnormal f16
+    assert_ne!(f32_to_f16_bits(f32::NAN) & 0x7FFF, 0x7C00);
+
+    // 3. Cubemap 6 faces expose frame_count=6 and distinct slices
+    let mut cube_px = Vec::with_capacity(6 * 4 * 4 * 4);
+    for face in 0..6u8 {
+        cube_px.extend(std::iter::repeat_n([face * 40, 10, 200 - face * 20, 255], 16).flatten());
+    }
+    let cube_layout = rusty_dds::EncodeLayout::flat_2d(rusty_dds::DecodeContent::Rgba8, 4, 4).cubemap();
+    let cube_dds = Dds::encode_from_rgba8(&cube_px, cube_layout).unwrap();
+    let mut cube_bytes = Vec::new();
+    cube_dds.write(&mut cube_bytes).unwrap();
+    let cube_path = std::env::temp_dir().join("ig_rusty_dds_dec_cube.dds");
+    std::fs::write(&cube_path, &cube_bytes).unwrap();
+    let cube_w = to_utf16(cube_path.to_str().unwrap());
+
+    unsafe {
+        let mut info: IGImageInfo = std::mem::zeroed();
+        assert_eq!(
+            load_meta(make_str_ref(&cube_w), &mut info, std::ptr::null_mut()),
+            status::OK
+        );
+        assert_eq!(info.frame_count, 6);
+
+        let mut f3 = IGPixelBuffer::default();
+        assert_eq!(
+            decode(make_str_ref(&cube_w), 3, &mut f3, std::ptr::null_mut()),
+            status::OK
+        );
+        let px3 = std::slice::from_raw_parts(f3.data, 4 * 4 * 4);
+        assert_eq!(px3[0], 120);
+        free_buf(&mut f3);
+    }
+    let _ = std::fs::remove_file(&cube_path);
+}
+
+#[test]
+fn ui_layout_supports_v1_controls_non_overlapping_at_min_and_default_sizes() {
+    for (w, h, dpi) in [(740, 540, 96u32), (960, 672, 96), (1440, 1008, 144)] {
+        let lay = DialogLayout::compute(w, h, dpi);
+        let controls = [
+            (ControlId::FormatDropdown, lay.format_box),
+            (ControlId::ContainerDropdown, lay.container_box),
+            (ControlId::MipmapsDropdown, lay.mipmaps_box),
+            (ControlId::QualityDropdown, lay.quality_box),
+            (ControlId::AlphaDropdown, lay.alpha_box),
+            (ControlId::SrgbCheck, lay.srgb_check),
+            (ControlId::PrevMipBtn, lay.prev_mip_btn),
+            (ControlId::NextMipBtn, lay.next_mip_btn),
+            (ControlId::AlphaViewBtn, lay.alpha_view_btn),
+            (ControlId::CompareOrigBtn, lay.compare_btn),
+            (ControlId::CheckerboardBtn, lay.checkerboard_btn),
+            (ControlId::ZoomToggleBtn, lay.zoom_btn),
+            (ControlId::RememberSkipCheck, lay.remember_check),
+            (ControlId::ResetAutoBtn, lay.reset_btn),
+            (ControlId::SaveBtn, lay.save_btn),
+            (ControlId::CancelBtn, lay.cancel_btn),
+        ];
+
+        for (i, (id_a, rect_a)) in controls.iter().enumerate() {
+            assert!(rect_a.w > 0 && rect_a.h > 0, "{id_a:?} collapsed at {w}x{h}@{dpi}");
+            let hit = lay.hit_test_state(
+                rect_a.x + rect_a.w / 2,
+                rect_a.y + rect_a.h / 2,
+                true,
+                true,
+                true,
+                true,
+            );
+            assert_eq!(hit, Some(*id_a), "hit mismatch for {id_a:?} at {w}x{h}@{dpi}");
+
+            for (id_b, rect_b) in controls.iter().skip(i + 1) {
+                let overlap_x = rect_a.x < rect_b.x + rect_b.w && rect_a.x + rect_a.w > rect_b.x;
+                let overlap_y = rect_a.y < rect_b.y + rect_b.h && rect_a.y + rect_a.h > rect_b.y;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "controls {id_a:?} and {id_b:?} overlap at {w}x{h}@{dpi}: {rect_a:?} vs {rect_b:?}"
+                );
+            }
+        }
+        assert!(lay.summary_card.h >= 90, "summary card too small at {w}x{h}@{dpi}");
+        assert!(lay.mip_label.x >= lay.prev_mip_btn.x + lay.prev_mip_btn.w);
+        assert!(lay.next_mip_btn.x + lay.next_mip_btn.w < lay.alpha_view_btn.x);
+    }
+}
+
+#[test]
+fn ui_layout_pan_clamping_zoom2x_alpha_view_and_premult_rendering() {
+    assert_eq!(clamp_preview_pan(20, 20, 16, 16, PreviewZoom::Fit, 50, -50), (0, 0));
+    assert_eq!(clamp_preview_pan(20, 20, 16, 16, PreviewZoom::Zoom1x, 50, -50), (0, 0));
+    assert_eq!(clamp_preview_pan(20, 20, 16, 16, PreviewZoom::Zoom2x, 50, -50), (6, -6));
+
+    let pal = build_palette(true, None, 4);
+    let mut img = vec![0u8; 16 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..16 {
+            let idx = (y * 16 + x) * 4;
+            if x < 8 {
+                img[idx..idx + 4].copy_from_slice(&[240, 10, 10, 40]);
+            } else {
+                img[idx..idx + 4].copy_from_slice(&[10, 220, 20, 250]);
+            }
+        }
+    }
+    let rect = Rect::new(0, 0, 16, 16);
+    let mut fb_left = vec![0u32; 16 * 16];
+    blend_preview_canvas(
+        &mut fb_left,
+        16,
+        16,
+        rect,
+        Some((&img, 16, 16)),
+        &pal,
+        false,
+        PreviewZoom::Zoom2x,
+        (8, 0),
+        PreviewChannelView::Rgba,
+        false,
+    );
+    let mut fb_right = vec![0u32; 16 * 16];
+    blend_preview_canvas(
+        &mut fb_right,
+        16,
+        16,
+        rect,
+        Some((&img, 16, 16)),
+        &pal,
+        false,
+        PreviewZoom::Zoom2x,
+        (-8, 0),
+        PreviewChannelView::Rgba,
+        false,
+    );
+    assert_ne!(fb_left[8 * 16 + 8], fb_right[8 * 16 + 8]);
+
+    let mut fb_alpha = vec![0u32; 16 * 16];
+    blend_preview_canvas(
+        &mut fb_alpha,
+        16,
+        16,
+        rect,
+        Some((&img, 16, 16)),
+        &pal,
+        false,
+        PreviewZoom::Zoom1x,
+        (0, 0),
+        PreviewChannelView::Alpha,
+        false,
+    );
+    assert_eq!(fb_alpha[0], RgbColor::new(40, 40, 40).to_bgra_u32());
+    assert_eq!(fb_alpha[15], RgbColor::new(250, 250, 250).to_bgra_u32());
+
+    let premult_white_half = [128u8, 128, 128, 128].repeat(4 * 4);
+    let light_pal = build_palette(false, None, 4);
+    let mut fb_pm = vec![0u32; 4 * 4];
+    blend_preview_canvas(
+        &mut fb_pm,
+        4,
+        4,
+        Rect::new(0, 0, 4, 4),
+        Some((&premult_white_half, 4, 4)),
+        &light_pal,
+        false,
+        PreviewZoom::Zoom1x,
+        (0, 0),
+        PreviewChannelView::Rgba,
+        true,
+    );
+    let r = ((fb_pm[0] >> 16) & 0xFF) as u8;
+    assert!(r >= 245, "premultiplied white over near-white bg must stay >=245, got {r}");
+}
+
+#[test]
+fn ui_layout_tab_order_respects_disabled_controls_and_summary_formats_v1_metadata() {
+    let tab_all = DialogLayout::tab_order(true, true, true, true);
+    assert!(tab_all.contains(&ControlId::ContainerDropdown));
+    assert!(tab_all.contains(&ControlId::SrgbCheck));
+    assert!(tab_all.contains(&ControlId::SaveBtn));
+
+    let tab_locked = DialogLayout::tab_order(false, false, false, false);
+    assert!(!tab_locked.contains(&ControlId::ContainerDropdown));
+    assert!(!tab_locked.contains(&ControlId::SrgbCheck));
+    assert!(!tab_locked.contains(&ControlId::SaveBtn));
+
+    let plan = resolve_encode_plan(
+        64,
+        64,
+        true,
+        100,
+        true,
+        None,
+        EncoderConfig {
+            format: FormatSetting::Bc7,
+            container: ContainerSetting::Dx10,
+            color_space: ColorSpaceSetting::Srgb,
+            quality: QualitySetting::Rdo,
+            mipmaps: MipmapSetting::Max(4),
+            ..EncoderConfig::default()
+        },
+    );
+    let lines = format_summary_lines(64, 64, true, plan, Some(8192), Some(25), Some(f64::INFINITY));
+    assert!(lines[0].contains("BC7") && lines[0].contains("sRGB"));
+    assert!(lines[1].contains("4 levels"));
+    assert!(lines[2].contains("RDO"));
+    assert!(lines[3].contains("Lossless"));
+}
+
+#[cfg(windows)]
+#[test]
+fn dialog_modal_owner_guard_and_live_keyboard_interactions_work() {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, IsWindowEnabled, VK_ESCAPE, VK_TAB,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        PostMessageW, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    };
+
+    // 1. Verify RAII ModalOwnerGuard restores enabled state on drop
+    let cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let title: Vec<u16> = "OwnerProbe\0".encode_utf16().collect();
+    let owner = unsafe {
+        CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            10,
+            10,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!owner.is_null());
+    unsafe {
+        EnableWindow(owner, 1);
+        assert_ne!(IsWindowEnabled(owner), 0);
+        {
+            let _guard = ModalOwnerGuard::acquire(owner);
+            assert_eq!(IsWindowEnabled(owner), 0);
+        }
+        assert_ne!(IsWindowEnabled(owner), 0);
+        DestroyWindow(owner);
+    }
+
+    // 2. Drive the live Export DDS dialog with Tab, Alpha('A'), Compare('O'), Zoom('Z'), and Esc
+    let rgba = [90u8, 140, 220, 128].repeat(16 * 16);
+    let out_path = std::env::temp_dir().join("ig_rusty_dds_live_ux_probe.dds");
+    let target_title: Vec<u16> = "Save DDS — ig_rusty_dds_live_ux_probe.dds\0"
+        .encode_utf16()
+        .collect();
+    let fallback_cancel = AtomicBool::new(false);
+    let esc_posted = AtomicBool::new(false);
+
+    let outcome = std::thread::scope(|s| {
+        s.spawn(|| {
+            struct FindCtx {
+                title: Vec<u16>,
+                found: isize,
+            }
+            unsafe extern "system" fn find_proc(hwnd: HWND, lparam: isize) -> i32 {
+                let ctx = &mut *(lparam as *mut FindCtx);
+                if IsWindowVisible(hwnd) == 0 {
+                    return 1;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != std::process::id() {
+                    return 1;
+                }
+                let mut buf = [0u16; 128];
+                let len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+                    hwnd,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                );
+                if len > 0 && buf[..len as usize] == ctx.title[..ctx.title.len() - 1] {
+                    ctx.found = hwnd as isize;
+                    return 0;
+                }
+                1
+            }
+
+            let mut hwnd: HWND = std::ptr::null_mut();
+            for _ in 0..80 {
+                let mut ctx = FindCtx {
+                    title: target_title.clone(),
+                    found: 0,
+                };
+                unsafe {
+                    EnumWindows(Some(find_proc), (&mut ctx as *mut FindCtx) as isize);
+                }
+                if ctx.found != 0 {
+                    hwnd = ctx.found as HWND;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if !hwnd.is_null() {
+                unsafe {
+                    PostMessageW(hwnd, WM_KEYDOWN, VK_TAB as usize, 0);
+                    PostMessageW(hwnd, WM_KEYDOWN, 'A' as usize, 0);
+                    PostMessageW(hwnd, WM_KEYDOWN, 'O' as usize, 0);
+                    PostMessageW(hwnd, WM_KEYDOWN, 'Z' as usize, 0);
+                    PostMessageW(hwnd, WM_LBUTTONDBLCLK, 0, ((400i32 << 16) | 500i32) as isize);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0) != 0 {
+                        esc_posted.store(true, Ordering::SeqCst);
+                    } else {
+                        fallback_cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            } else {
+                fallback_cancel.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let input = DialogInput {
+            rgba: &rgba,
+            width: 16,
+            height: 16,
+            preserve_alpha: true,
+            has_real_alpha: true,
+            host_quality: 100,
+            source_meta: None,
+            dest_path: &out_path,
+            host_config_dir: None,
+            initial_config: EncoderConfig::default(),
+            is_canceled: &|| fallback_cancel.load(Ordering::Relaxed),
+        };
+        show_export_dialog(&input)
+    });
+
+    assert!(
+        esc_posted.load(Ordering::SeqCst),
+        "live dialog window with expected title did not appear"
+    );
+    assert!(
+        matches!(outcome, DialogOutcome::Canceled),
+        "expected Canceled after VK_ESCAPE, got {outcome:?}"
+    );
+}
+
+#[test]
+fn c_abi_decodes_d3d9_fixtures_and_applies_full_custom_ini_over_abi() {
+    use ig_rusty_dds::abi::{IGImageInfo, IGPixelBuffer, IG_PLUGIN_ABI_VERSION};
+    use ig_rusty_dds::ig_plugin_get_api;
+
+    let host = test_host_api();
+    let plugin = unsafe { &*ig_plugin_get_api(IG_PLUGIN_ABI_VERSION, host) };
+    let mut codec_ptr: *mut ig_rusty_dds::abi::IGCodecApi = std::ptr::null_mut();
+    assert_eq!(unsafe { plugin.get_codec.unwrap()(0, &mut codec_ptr) }, status::OK);
+    let codec = unsafe { &*codec_ptr };
+    let can_sig = codec.can_handle_signature.unwrap();
+    let load_meta = codec.load_metadata.unwrap();
+    let decode = codec.decode_static_raster.unwrap();
+    let free_buf = codec.free_pixel_buffer.unwrap();
+
+    // 1. Decode synthetic D3D9 textures through the C ABI decoder entry points.
+    let d3d9_tmp = std::env::temp_dir().join("ig_rusty_dds_c_abi_d3d9");
+    let _ = std::fs::remove_dir_all(&d3d9_tmp);
+    std::fs::create_dir_all(&d3d9_tmp).unwrap();
+    let sample_rgba = [60u8, 140, 210, 160].repeat(16 * 16);
+    for (name, fmt, mips) in [
+        ("dxt1_mip.dds", FormatSetting::Dxt1, MipmapSetting::Full),
+        ("dxt3_mip.dds", FormatSetting::Dxt3, MipmapSetting::Full),
+        ("dxt5_mip.dds", FormatSetting::Dxt5, MipmapSetting::Full),
+        ("dxt1_nomip.dds", FormatSetting::Dxt1, MipmapSetting::None),
+    ] {
+        let plan = resolve_encode_plan(
+            16,
+            16,
+            true,
+            100,
+            fmt != FormatSetting::Dxt1,
+            None,
+            EncoderConfig {
+                format: fmt,
+                container: ContainerSetting::D3d9,
+                mipmaps: mips,
+                ..EncoderConfig::default()
+            },
+        );
+        let (_, header) = encode_rgba_with_plan(&sample_rgba, 16, 16, plan, &|| false).unwrap();
+        let p = d3d9_tmp.join(name);
+        std::fs::write(&p, &header).unwrap();
+        let path_w = to_utf16(p.to_str().unwrap());
+        unsafe {
+            assert_ne!(
+                can_sig(header.as_ptr(), header.len().min(64) as i32),
+                0
+            );
+            let mut info: IGImageInfo = std::mem::zeroed();
+            assert_eq!(load_meta(make_str_ref(&path_w), &mut info, std::ptr::null_mut()), status::OK);
+            assert_eq!((info.width, info.height), (16, 16));
+            assert_eq!(info.pixel_format, pixel_format::RGBA8_UNORM);
+            let mut buf = IGPixelBuffer::default();
+            assert_eq!(decode(make_str_ref(&path_w), 0, &mut buf, std::ptr::null_mut()), status::OK);
+            assert_eq!(buf.width, info.width);
+            assert_eq!(buf.height, info.height);
+            assert!(!buf.data.is_null());
+            free_buf(&mut buf);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d3d9_tmp);
+
+    // 2. Verify custom dds_encoder.ini with all v1.0.0 keys drives headless encode_to_path cleanly (race-free).
+    let custom_root = std::env::temp_dir().join("ig_rusty_dds_full_ini_abi_test");
+    let plugin_dir = custom_root.join("_plugins").join("Plugin_RustyDds");
+    let _ = std::fs::remove_dir_all(&custom_root);
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("dds_encoder.ini"),
+        "format = bc5\ncontainer = dx10\nmipmaps = max4\nquality = rdo\nsrgb = linear\nalpha = premultiplied\nshow_dialog = false\nbounds = 100, 120, 960, 672\n",
+    )
+    .unwrap();
+
+    let cfg = EncoderConfig::load_from_host_config_dir(Some(&custom_root));
+    assert_eq!(cfg.format, FormatSetting::Bc5);
+    assert_eq!(cfg.container, ContainerSetting::Dx10);
+    assert_eq!(cfg.mipmaps, MipmapSetting::Max(4));
+    assert_eq!(cfg.quality, QualitySetting::Rdo);
+    assert_eq!(cfg.color_space, ColorSpaceSetting::Linear);
+    assert_eq!(cfg.alpha_mode, AlphaModeSetting::Premultiplied);
+    assert!(!cfg.show_dialog);
+
+    let bgra = [80u8, 160, 200, 255].repeat(32 * 32);
+    let src_buf = IGPixelBuffer {
+        data: bgra.as_ptr().cast_mut(),
+        width: 32,
+        height: 32,
+        stride: 32 * 4,
+        pixel_format: pixel_format::BGRA8_UNORM,
+        release_context: std::ptr::null_mut(),
+    };
+    let out_path = custom_root.join("out_bc5.dds");
+    let opts = IGEncodeOptions::default();
+
+    let st = unsafe {
+        ig_rusty_dds::dds_encode::encode_to_path(
+            &out_path,
+            &src_buf,
+            &opts,
+            cfg,
+            Some(&custom_root),
+            &|| false,
+        )
+    };
+    assert_eq!(st, status::OK);
+
+    let out_bytes = std::fs::read(&out_path).unwrap();
+    let dds = Dds::read(&mut out_bytes.as_slice()).unwrap();
+    assert_eq!(dds.get_dxgi_format(), Some(DxgiFormat::BC5_UNorm));
+    assert_eq!(dds.get_num_mipmap_levels(), 4);
+    let _ = std::fs::remove_dir_all(&custom_root);
 }

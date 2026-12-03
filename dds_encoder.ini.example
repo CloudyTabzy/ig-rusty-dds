@@ -1,20 +1,32 @@
-# Optional configuration for the Rusty DDS ImageGlass 10 plugin.
+# Optional configuration for the Rusty DDS ImageGlass 10 plugin (v1.0.0).
 # Copy this file as `dds_encoder.ini` into:
 #   %LocalAppData%\ImageGlass\_plugins\Plugin_RustyDds\dds_encoder.ini
 
-# format = auto | dxt1 | dxt3 | dxt5 | bc7 | rgba8 | bgra8
+# format = auto | dxt1 | dxt3 | dxt5 | bc4 | bc5 | bc7 | rgba8 | bgra8
 format = auto
 
 # container = auto | d3d9 | dx10
 container = auto
 
-# mipmaps = auto | full | none
+# mipmaps = auto | full | max8 | max4 | max2 | none
+# Custom max caps max2..max16 are also supported (for example: mipmaps = max6).
 mipmaps = auto
 
-# quality = auto | quality | fast
+# quality = auto | quality | rdo | fast
 quality = auto
+
+# srgb = auto | linear | srgb
+# Only applies when writing a DX10 container (except BC4/BC5 linear formats).
+srgb = auto
+
+# alpha = auto | straight | premultiplied | opaque
+# Applies to alpha-capable formats (DXT3, DXT5, BC7, RGBA8, BGRA8).
+alpha = auto
 
 # show_dialog = true | false
 # When true, saving as .dds opens the interactive settings & live mipmap preview window.
-# Set to false (or tick "Remember settings & skip dialog next time") for one-click saves.
+# Tip: Even when show_dialog = false, hold Shift while saving to open the dialog once.
 show_dialog = true
+
+# Optional remembered dialog window bounds (x, y, width, height) managed automatically:
+# bounds = 100, 100, 960, 672

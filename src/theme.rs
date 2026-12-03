@@ -158,28 +158,229 @@ pub fn build_palette(
 }
 
 pub fn parse_checkerboard_size_from_igconfig(json: &str) -> Option<u32> {
-    let key_idx = json.find("\"CheckerboardSize\"")?;
-    let after_key = &json[key_idx + "\"CheckerboardSize\"".len()..];
-    let colon_idx = after_key.find(':')?;
-    let after_colon = after_key[colon_idx + 1..].trim_start();
-    let digits: String = after_colon
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
+    let raw = find_json_value_slice(json, "CheckerboardSize")?;
+    let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<u32>().ok()
+}
+
+pub fn parse_json_string_field(json: &str, key: &str) -> Option<String> {
+    let raw = find_json_value_slice(json, key)?;
+    let rest = raw.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+pub fn parse_json_bool_field(json: &str, key: &str) -> Option<bool> {
+    let raw = find_json_value_slice(json, key)?;
+    if raw.starts_with("true") {
+        Some(true)
+    } else if raw.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn find_json_value_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pattern = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = json[search_from..].find(&pattern) {
+        let after_key_idx = search_from + rel + pattern.len();
+        let after_ws = json[after_key_idx..].trim_start();
+        if let Some(after_colon) = after_ws.strip_prefix(':') {
+            return Some(after_colon.trim_start());
+        }
+        search_from = after_key_idx;
+    }
+    None
+}
+
+/// Parses CSS hex `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` into `RgbColor`.
+pub fn parse_css_hex_rgb(hex: &str) -> Option<RgbColor> {
+    let h = hex.trim().strip_prefix('#')?;
+    let bytes = h.as_bytes();
+    let hex_nib = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(10 + (b - b'a')),
+            b'A'..=b'F' => Some(10 + (b - b'A')),
+            _ => None,
+        }
+    };
+    let hex_pair = |hi: u8, lo: u8| -> Option<u8> {
+        Some((hex_nib(hi)? << 4) | hex_nib(lo)?)
+    };
+
+    match bytes.len() {
+        3 | 4 => {
+            let r = hex_nib(bytes[0])? * 17;
+            let g = hex_nib(bytes[1])? * 17;
+            let b = hex_nib(bytes[2])? * 17;
+            Some(RgbColor::new(r, g, b))
+        }
+        6 | 8 => {
+            let r = hex_pair(bytes[0], bytes[1])?;
+            let g = hex_pair(bytes[2], bytes[3])?;
+            let b = hex_pair(bytes[4], bytes[5])?;
+            Some(RgbColor::new(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+pub fn palette_from_igtheme(
+    theme_json: &str,
+    system_accent_abgr: Option<u32>,
+    checkerboard_size: u32,
+    fallback_dark: bool,
+) -> ThemePalette {
+    let is_dark = parse_json_bool_field(theme_json, "IsDarkMode").unwrap_or(fallback_dark);
+    let mut pal = build_palette(is_dark, system_accent_abgr, checkerboard_size);
+
+    let bg = parse_json_string_field(theme_json, "BgColor").and_then(|s| parse_css_hex_rgb(&s));
+    let menu =
+        parse_json_string_field(theme_json, "MenuBgColor").and_then(|s| parse_css_hex_rgb(&s));
+    let text = parse_json_string_field(theme_json, "TextColor").and_then(|s| parse_css_hex_rgb(&s));
+
+    // Built-in Kobe uses alpha-blended #151b1faa / #fffa with exact tuned surfaces; apply full
+    // derivation whenever custom theme colors differ from Kobe defaults.
+    if let Some(bg_col) = bg {
+        pal.window_bg = bg_col;
+        let toward = if is_dark {
+            RgbColor::new(255, 255, 255)
+        } else {
+            RgbColor::new(0, 0, 0)
+        };
+        let shade = if is_dark {
+            RgbColor::new(0, 0, 0)
+        } else {
+            RgbColor::new(255, 255, 255)
+        };
+        let card = menu.unwrap_or_else(|| bg_col.lerp(toward, 0.06));
+        pal.card_bg = card;
+        pal.control_bg = if is_dark {
+            card.lerp(toward, 0.05)
+        } else {
+            RgbColor::new(255, 255, 255).lerp(card, 0.25)
+        };
+        pal.control_hover = pal.control_bg.lerp(toward, if is_dark { 0.08 } else { 0.06 });
+        pal.control_pressed = pal.control_bg.lerp(shade, 0.14);
+        pal.control_disabled = card.lerp(bg_col, 0.5);
+        pal.border = card.lerp(toward, if is_dark { 0.14 } else { 0.12 });
+        pal.border_bottom = pal.border.lerp(toward, 0.14);
+        pal.footer_bg = bg_col.lerp(shade, if is_dark { 0.2 } else { 0.04 });
+        pal.footer_border = pal.border.lerp(bg_col, 0.35);
+        pal.preview_bg = bg_col.lerp(shade, if is_dark { 0.25 } else { 0.03 });
+    } else if let Some(menu_col) = menu {
+        pal.card_bg = menu_col;
+    }
+
+    if let Some(txt) = text {
+        pal.text_primary = txt;
+        pal.text_secondary = txt.lerp(pal.window_bg, 0.32);
+        pal.text_disabled = txt.lerp(pal.window_bg, 0.56);
+    }
+
+    pal
+}
+
+fn find_igtheme_json(host_config_dir: Option<&Path>, theme_name: &str) -> Option<String> {
+    if theme_name.is_empty() {
+        return None;
+    }
+    if let Some(dir) = host_config_dir {
+        let p = dir.join("_themes").join(theme_name).join("igtheme.json");
+        if let Ok(txt) = std::fs::read_to_string(p) {
+            return Some(txt);
+        }
+    }
+    if let Some(exe_dir) = current_process_dir() {
+        let p = exe_dir.join("_themes").join(theme_name).join("igtheme.json");
+        if let Ok(txt) = std::fs::read_to_string(p) {
+            return Some(txt);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn current_process_dir() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || (len as usize) >= buf.len() {
+        return None;
+    }
+    let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+    std::path::Path::new(&path_str)
+        .parent()
+        .map(std::path::Path::to_path_buf)
+}
+
+#[cfg(not(windows))]
+fn current_process_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+}
+
+pub fn load_theme_with_system_mode(
+    host_config_dir: Option<&Path>,
+    system_is_dark: bool,
+    accent: Option<u32>,
+) -> ThemePalette {
+    let igconfig_txt = host_config_dir
+        .map(|d| d.join("igconfig.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok());
+
+    let checkerboard_size = igconfig_txt
+        .as_deref()
+        .and_then(parse_checkerboard_size_from_igconfig)
+        .unwrap_or(10);
+
+    let theme_name = igconfig_txt
+        .as_deref()
+        .and_then(|txt| {
+            let key = if system_is_dark { "DarkTheme" } else { "LightTheme" };
+            parse_json_string_field(txt, key)
+        })
+        .unwrap_or_else(|| {
+            if system_is_dark {
+                "Kobe".to_string()
+            } else {
+                "Kobe-Light".to_string()
+            }
+        });
+
+    if let Some(theme_txt) = find_igtheme_json(host_config_dir, &theme_name) {
+        // Only override hardcoded Kobe colors if user selected a custom theme name.
+        if theme_name != "Kobe" && theme_name != "Kobe-Light" {
+            return palette_from_igtheme(&theme_txt, accent, checkerboard_size, system_is_dark);
+        }
+        let is_dark = parse_json_bool_field(&theme_txt, "IsDarkMode").unwrap_or(system_is_dark);
+        return build_palette(is_dark, accent, checkerboard_size);
+    }
+
+    build_palette(system_is_dark, accent, checkerboard_size)
 }
 
 pub fn load_theme(host_config_dir: Option<&Path>) -> ThemePalette {
     let is_dark = read_windows_apps_dark_mode().unwrap_or(true);
     let accent = read_windows_dwm_accent();
-
-    let checkerboard_size = host_config_dir
-        .map(|d| d.join("igconfig.json"))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|txt| parse_checkerboard_size_from_igconfig(&txt))
-        .unwrap_or(10);
-
-    build_palette(is_dark, accent, checkerboard_size)
+    load_theme_with_system_mode(host_config_dir, is_dark, accent)
 }
 
 #[cfg(windows)]

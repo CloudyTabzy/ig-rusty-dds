@@ -1,9 +1,10 @@
 //! DPI-aware ImageGlass / Fluent UI layout, hit-testing, pixel-buffer UI primitives, and preview compositor.
 
-use rusty_dds::EncodeQuality;
+use rusty_dds::{AlphaMode, EncodeQuality};
 
 use crate::config::{
-    ContainerSetting, EncoderConfig, FormatSetting, MipmapSetting, QualitySetting,
+    AlphaModeSetting, ColorSpaceSetting, ContainerSetting, EncoderConfig, FormatSetting,
+    MipmapSetting, QualitySetting,
 };
 use crate::dds_encode::{ContainerKind, EncodePlan, TargetFormat};
 use crate::theme::{RgbColor, ThemePalette};
@@ -49,8 +50,12 @@ pub enum ControlId {
     ContainerDropdown,
     MipmapsDropdown,
     QualityDropdown,
+    AlphaDropdown,
+    SrgbCheck,
     PrevMipBtn,
     NextMipBtn,
+    AlphaViewBtn,
+    CompareOrigBtn,
     CheckerboardBtn,
     ZoomToggleBtn,
     RememberSkipCheck,
@@ -77,11 +82,17 @@ pub struct DialogLayout {
     pub mipmaps_box: Rect,
     pub quality_label: Rect,
     pub quality_box: Rect,
+    pub alpha_label: Rect,
+    pub alpha_box: Rect,
+    pub srgb_label: Rect,
+    pub srgb_check: Rect,
     pub summary_card: Rect,
     pub preview_bar: Rect,
     pub prev_mip_btn: Rect,
     pub mip_label: Rect,
     pub next_mip_btn: Rect,
+    pub alpha_view_btn: Rect,
+    pub compare_btn: Rect,
     pub checkerboard_btn: Rect,
     pub zoom_btn: Rect,
     pub preview_canvas: Rect,
@@ -101,32 +112,32 @@ pub fn scale_dip(val: i32, dpi: u32) -> i32 {
 impl DialogLayout {
     pub fn compute(width: i32, height: i32, dpi: u32) -> Self {
         let s = |v: i32| scale_dip(v, dpi);
-        let width = width.max(s(540));
-        let height = height.max(s(420));
+        let width = width.max(s(740));
+        let height = height.max(s(540));
 
-        let footer_h = s(58);
-        let content_h = (height - footer_h).max(s(300));
+        let footer_h = s(56);
+        let content_h = (height - footer_h).max(s(320));
         let footer = Rect::new(0, content_h, width, height - content_h);
 
-        let left_w = s(316).min((width * 42) / 100).max(s(260));
+        let left_w = s(324).min((width * 39) / 100).max(s(268));
         let left_pane = Rect::new(0, 0, left_w, content_h);
         let right_pane = Rect::new(left_w, 0, (width - left_w).max(0), content_h);
 
-        // Left settings column (ImageGlass PrintWindowView-inspired)
-        let pad = s(20);
+        // Left settings column (ImageGlass Fluent layout)
+        let pad = s(18);
         let lx = left_pane.x + pad;
         let lw = (left_pane.w - 2 * pad).max(40);
-        let mut y = s(18);
+        let mut y = s(14);
 
-        let heading = Rect::new(lx, y, lw, s(26));
-        y += s(27);
-        let subtitle = Rect::new(lx, y, lw, s(18));
-        y += s(26);
+        let heading = Rect::new(lx, y, lw, s(24));
+        y += s(25);
+        let subtitle = Rect::new(lx, y, lw, s(17));
+        y += s(22);
 
-        let label_h = s(18);
-        let box_h = s(32);
-        let label_gap = s(21);
-        let section_gap = s(42);
+        let label_h = s(16);
+        let box_h = s(29);
+        let label_gap = s(18);
+        let section_gap = s(34);
 
         let format_label = Rect::new(lx, y, lw, label_h);
         y += label_gap;
@@ -146,39 +157,60 @@ impl DialogLayout {
         let quality_label = Rect::new(lx, y, lw, label_h);
         y += label_gap;
         let quality_box = Rect::new(lx, y, lw, box_h);
-        y += s(44);
+        y += section_gap;
 
-        let summary_h = (content_h - s(16) - y).max(s(72));
+        // Compact Alpha Mode + sRGB row
+        let col_gap = s(10);
+        let srgb_w = s(88).min(((lw - col_gap) * 34) / 100).max(s(66));
+        let alpha_w = (lw - col_gap - srgb_w).max(s(80));
+        let srgb_x = lx + alpha_w + col_gap;
+
+        let alpha_label = Rect::new(lx, y, alpha_w, label_h);
+        let srgb_label = Rect::new(srgb_x, y, srgb_w, label_h);
+        y += label_gap;
+        let alpha_box = Rect::new(lx, y, alpha_w, box_h);
+        let srgb_check = Rect::new(srgb_x, y, srgb_w, box_h);
+        y += s(38);
+
+        let summary_h = (content_h - s(14) - y).max(s(90));
         let summary_card = Rect::new(lx, y, lw, summary_h);
 
         // Right live mipmap preview pane
-        let rpad = s(18);
+        let rpad = s(16);
         let rx = right_pane.x + rpad;
-        let rw = (right_pane.w - 2 * rpad).max(s(180));
-        let bar_y = s(16);
-        let bar_h = s(32);
+        let rw = (right_pane.w - 2 * rpad).max(s(220));
+        let bar_y = s(14);
+        let bar_h = s(30);
         let preview_bar = Rect::new(rx, bar_y, rw, bar_h);
 
-        let step_w = s(30);
-        let prev_mip_btn = Rect::new(rx, bar_y, step_w, bar_h);
-        let mip_label_w = s(144).min((rw - s(246)).max(s(86)));
-        let mip_label = Rect::new(rx + step_w + s(4), bar_y, mip_label_w, bar_h);
-        let next_mip_btn = Rect::new(mip_label.x + mip_label.w + s(4), bar_y, step_w, bar_h);
-
         let zoom_w = s(72);
-        let checker_w = s(96);
+        let checker_w = s(68);
+        let compare_w = s(48);
+        let alpha_view_w = s(52);
+        let r_gap = s(5);
+
         let zoom_btn = Rect::new(rx + rw - zoom_w, bar_y, zoom_w, bar_h);
-        let checkerboard_btn = Rect::new(zoom_btn.x - s(8) - checker_w, bar_y, checker_w, bar_h);
+        let checkerboard_btn = Rect::new(zoom_btn.x - r_gap - checker_w, bar_y, checker_w, bar_h);
+        let compare_btn = Rect::new(checkerboard_btn.x - r_gap - compare_w, bar_y, compare_w, bar_h);
+        let alpha_view_btn = Rect::new(compare_btn.x - r_gap - alpha_view_w, bar_y, alpha_view_w, bar_h);
+
+        let step_w = s(26);
+        let l_gap = s(4);
+        let prev_mip_btn = Rect::new(rx, bar_y, step_w, bar_h);
+        let avail_mip_label = (alpha_view_btn.x - s(10) - rx - 2 * step_w - 2 * l_gap).max(s(72));
+        let mip_label_w = s(134).min(avail_mip_label);
+        let mip_label = Rect::new(rx + step_w + l_gap, bar_y, mip_label_w, bar_h);
+        let next_mip_btn = Rect::new(mip_label.x + mip_label.w + l_gap, bar_y, step_w, bar_h);
 
         let status_h = s(22);
-        let preview_status = Rect::new(rx, content_h - s(14) - status_h, rw, status_h);
+        let preview_status = Rect::new(rx, content_h - s(12) - status_h, rw, status_h);
 
-        let canvas_y = preview_bar.y + preview_bar.h + s(12);
+        let canvas_y = preview_bar.y + preview_bar.h + s(10);
         let canvas_h = (preview_status.y - s(8) - canvas_y).max(s(80));
         let preview_canvas = Rect::new(rx, canvas_y, rw, canvas_h);
 
         // DialogWindow footer bar
-        let fpad = s(20);
+        let fpad = s(18);
         let btn_h = s(32);
         let btn_y = footer.y + (footer.h - btn_h) / 2;
         let btn_gap = s(10);
@@ -191,7 +223,7 @@ impl DialogLayout {
         let save_btn = Rect::new(cancel_btn.x - btn_gap - save_w, btn_y, save_w, btn_h);
         let reset_btn = Rect::new(save_btn.x - btn_gap - reset_w, btn_y, reset_w, btn_h);
 
-        let rem_w = (reset_btn.x - s(16) - fpad).min(s(290)).max(s(120));
+        let rem_w = (reset_btn.x - s(14) - fpad).min(s(300)).max(s(120));
         let remember_check = Rect::new(fpad, btn_y, rem_w, btn_h);
 
         Self {
@@ -211,11 +243,17 @@ impl DialogLayout {
             mipmaps_box,
             quality_label,
             quality_box,
+            alpha_label,
+            alpha_box,
+            srgb_label,
+            srgb_check,
             summary_card,
             preview_bar,
             prev_mip_btn,
             mip_label,
             next_mip_btn,
+            alpha_view_btn,
+            compare_btn,
             checkerboard_btn,
             zoom_btn,
             preview_canvas,
@@ -227,7 +265,15 @@ impl DialogLayout {
         }
     }
 
-    pub fn hit_test(&self, x: i32, y: i32, container_enabled: bool) -> Option<ControlId> {
+    pub fn hit_test_state(
+        &self,
+        x: i32,
+        y: i32,
+        container_enabled: bool,
+        alpha_enabled: bool,
+        srgb_enabled: bool,
+        save_enabled: bool,
+    ) -> Option<ControlId> {
         let candidates = [
             (ControlId::FormatDropdown, self.format_box, true),
             (
@@ -237,13 +283,17 @@ impl DialogLayout {
             ),
             (ControlId::MipmapsDropdown, self.mipmaps_box, true),
             (ControlId::QualityDropdown, self.quality_box, true),
+            (ControlId::AlphaDropdown, self.alpha_box, alpha_enabled),
+            (ControlId::SrgbCheck, self.srgb_check, srgb_enabled),
             (ControlId::PrevMipBtn, self.prev_mip_btn, true),
             (ControlId::NextMipBtn, self.next_mip_btn, true),
+            (ControlId::AlphaViewBtn, self.alpha_view_btn, true),
+            (ControlId::CompareOrigBtn, self.compare_btn, true),
             (ControlId::CheckerboardBtn, self.checkerboard_btn, true),
             (ControlId::ZoomToggleBtn, self.zoom_btn, true),
             (ControlId::RememberSkipCheck, self.remember_check, true),
             (ControlId::ResetAutoBtn, self.reset_btn, true),
-            (ControlId::SaveBtn, self.save_btn, true),
+            (ControlId::SaveBtn, self.save_btn, save_enabled),
             (ControlId::CancelBtn, self.cancel_btn, true),
         ];
 
@@ -255,14 +305,51 @@ impl DialogLayout {
         None
     }
 
+    pub fn hit_test(&self, x: i32, y: i32, container_enabled: bool) -> Option<ControlId> {
+        self.hit_test_state(x, y, container_enabled, true, true, true)
+    }
+
+    pub fn tab_order(
+        container_enabled: bool,
+        alpha_enabled: bool,
+        srgb_enabled: bool,
+        save_enabled: bool,
+    ) -> Vec<ControlId> {
+        let all = [
+            (ControlId::FormatDropdown, true),
+            (ControlId::ContainerDropdown, container_enabled),
+            (ControlId::MipmapsDropdown, true),
+            (ControlId::QualityDropdown, true),
+            (ControlId::AlphaDropdown, alpha_enabled),
+            (ControlId::SrgbCheck, srgb_enabled),
+            (ControlId::PrevMipBtn, true),
+            (ControlId::NextMipBtn, true),
+            (ControlId::AlphaViewBtn, true),
+            (ControlId::CompareOrigBtn, true),
+            (ControlId::CheckerboardBtn, true),
+            (ControlId::ZoomToggleBtn, true),
+            (ControlId::RememberSkipCheck, true),
+            (ControlId::ResetAutoBtn, true),
+            (ControlId::SaveBtn, save_enabled),
+            (ControlId::CancelBtn, true),
+        ];
+        all.into_iter()
+            .filter_map(|(id, en)| en.then_some(id))
+            .collect()
+    }
+
     pub fn rect_for(&self, id: ControlId) -> Rect {
         match id {
             ControlId::FormatDropdown => self.format_box,
             ControlId::ContainerDropdown => self.container_box,
             ControlId::MipmapsDropdown => self.mipmaps_box,
             ControlId::QualityDropdown => self.quality_box,
+            ControlId::AlphaDropdown => self.alpha_box,
+            ControlId::SrgbCheck => self.srgb_check,
             ControlId::PrevMipBtn => self.prev_mip_btn,
             ControlId::NextMipBtn => self.next_mip_btn,
+            ControlId::AlphaViewBtn => self.alpha_view_btn,
+            ControlId::CompareOrigBtn => self.compare_btn,
             ControlId::CheckerboardBtn => self.checkerboard_btn,
             ControlId::ZoomToggleBtn => self.zoom_btn,
             ControlId::RememberSkipCheck => self.remember_check,
@@ -276,7 +363,62 @@ impl DialogLayout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewZoom {
     Fit,
-    Actual,
+    Zoom1x,
+    Zoom2x,
+    Zoom4x,
+}
+
+impl PreviewZoom {
+    pub const fn scale_factor(self) -> Option<u32> {
+        match self {
+            PreviewZoom::Fit => None,
+            PreviewZoom::Zoom1x => Some(1),
+            PreviewZoom::Zoom2x => Some(2),
+            PreviewZoom::Zoom4x => Some(4),
+        }
+    }
+
+    pub const fn next_cycle(self) -> Self {
+        match self {
+            PreviewZoom::Fit => PreviewZoom::Zoom1x,
+            PreviewZoom::Zoom1x => PreviewZoom::Zoom2x,
+            PreviewZoom::Zoom2x => PreviewZoom::Zoom4x,
+            PreviewZoom::Zoom4x => PreviewZoom::Fit,
+        }
+    }
+
+    pub const fn step(self, delta: i32) -> Self {
+        if delta > 0 {
+            match self {
+                PreviewZoom::Fit => PreviewZoom::Zoom1x,
+                PreviewZoom::Zoom1x => PreviewZoom::Zoom2x,
+                PreviewZoom::Zoom2x | PreviewZoom::Zoom4x => PreviewZoom::Zoom4x,
+            }
+        } else if delta < 0 {
+            match self {
+                PreviewZoom::Zoom4x => PreviewZoom::Zoom2x,
+                PreviewZoom::Zoom2x => PreviewZoom::Zoom1x,
+                PreviewZoom::Zoom1x | PreviewZoom::Fit => PreviewZoom::Fit,
+            }
+        } else {
+            self
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            PreviewZoom::Fit => "Zoom: Fit",
+            PreviewZoom::Zoom1x => "Zoom: 1:1",
+            PreviewZoom::Zoom2x => "Zoom: 2:1",
+            PreviewZoom::Zoom4x => "Zoom: 4:1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewChannelView {
+    Rgba,
+    Alpha,
 }
 
 #[derive(Debug, Clone)]
@@ -285,10 +427,15 @@ pub struct DialogSettingsState {
     pub container: ContainerSetting,
     pub mipmaps: MipmapSetting,
     pub quality: QualitySetting,
+    pub color_space: ColorSpaceSetting,
+    pub alpha_mode: AlphaModeSetting,
     pub remember_and_skip: bool,
     pub selected_mip: u32,
     pub show_checkerboard: bool,
     pub zoom: PreviewZoom,
+    pub pan: (i32, i32),
+    pub channel_view: PreviewChannelView,
+    pub show_original: bool,
 }
 
 impl DialogSettingsState {
@@ -297,6 +444,8 @@ impl DialogSettingsState {
             TargetFormat::Dxt1 => FormatSetting::Dxt1,
             TargetFormat::Dxt3 => FormatSetting::Dxt3,
             TargetFormat::Dxt5 => FormatSetting::Dxt5,
+            TargetFormat::Bc4 => FormatSetting::Bc4,
+            TargetFormat::Bc5 => FormatSetting::Bc5,
             TargetFormat::Bc7 => FormatSetting::Bc7,
             TargetFormat::Bgra8 => FormatSetting::Bgra8,
             TargetFormat::Rgba8 => FormatSetting::Rgba8,
@@ -305,14 +454,29 @@ impl DialogSettingsState {
             ContainerKind::D3d9 => ContainerSetting::D3d9,
             ContainerKind::Dx10 => ContainerSetting::Dx10,
         };
-        let mipmaps = if plan.mipmap_levels <= 1 {
+        let mipmaps = if matches!(config.mipmaps, MipmapSetting::Max(_)) {
+            config.mipmaps
+        } else if plan.mipmap_levels <= 1 {
             MipmapSetting::None
         } else {
             MipmapSetting::Full
         };
-        let quality = match plan.quality {
-            EncodeQuality::Fast => QualitySetting::Fast,
-            _ => QualitySetting::Quality,
+        let quality = if plan.use_rdo {
+            QualitySetting::Rdo
+        } else if matches!(plan.quality, EncodeQuality::Fast) {
+            QualitySetting::Fast
+        } else {
+            QualitySetting::Quality
+        };
+        let color_space = if plan.is_srgb {
+            ColorSpaceSetting::Srgb
+        } else {
+            ColorSpaceSetting::Linear
+        };
+        let alpha_mode = match plan.alpha_mode {
+            AlphaMode::PreMultiplied => AlphaModeSetting::Premultiplied,
+            AlphaMode::Opaque => AlphaModeSetting::Opaque,
+            _ => AlphaModeSetting::Straight,
         };
 
         Self {
@@ -320,23 +484,51 @@ impl DialogSettingsState {
             container,
             mipmaps,
             quality,
+            color_space,
+            alpha_mode,
             remember_and_skip: !config.show_dialog,
             selected_mip: 0,
             show_checkerboard: default_checkerboard,
             zoom: PreviewZoom::Fit,
+            pan: (0, 0),
+            channel_view: PreviewChannelView::Rgba,
+            show_original: false,
         }
     }
 
     pub fn is_container_enabled(&self) -> bool {
-        self.format != FormatSetting::Bc7
+        !matches!(
+            self.format,
+            FormatSetting::Bc4 | FormatSetting::Bc5 | FormatSetting::Bc7
+        )
     }
 
     pub fn effective_container(&self) -> ContainerSetting {
-        if self.format == FormatSetting::Bc7 {
+        if !self.is_container_enabled() {
             ContainerSetting::Dx10
         } else {
             self.container
         }
+    }
+
+    pub fn is_alpha_enabled(&self) -> bool {
+        matches!(
+            self.format,
+            FormatSetting::Dxt3
+                | FormatSetting::Dxt5
+                | FormatSetting::Bc7
+                | FormatSetting::Rgba8
+                | FormatSetting::Bgra8
+        )
+    }
+
+    pub fn is_srgb_enabled(&self) -> bool {
+        self.effective_container() == ContainerSetting::Dx10
+            && !matches!(self.format, FormatSetting::Bc4 | FormatSetting::Bc5)
+    }
+
+    pub fn effective_srgb(&self) -> bool {
+        self.is_srgb_enabled() && self.color_space == ColorSpaceSetting::Srgb
     }
 
     pub fn to_encoder_config(&self, show_dialog: bool) -> EncoderConfig {
@@ -345,7 +537,18 @@ impl DialogSettingsState {
             container: self.effective_container(),
             mipmaps: self.mipmaps,
             quality: self.quality,
+            color_space: if self.is_srgb_enabled() {
+                self.color_space
+            } else {
+                ColorSpaceSetting::Linear
+            },
+            alpha_mode: if self.is_alpha_enabled() {
+                self.alpha_mode
+            } else {
+                AlphaModeSetting::Opaque
+            },
             show_dialog,
+            dialog_bounds: None,
         }
     }
 }
@@ -355,6 +558,8 @@ pub fn format_options() -> &'static [(FormatSetting, &'static str)] {
         (FormatSetting::Dxt1, "DXT1 (BC1) — Opaque / smallest"),
         (FormatSetting::Dxt3, "DXT3 (BC2) — Explicit 4-bit alpha"),
         (FormatSetting::Dxt5, "DXT5 (BC3) — Smooth alpha"),
+        (FormatSetting::Bc4, "BC4 (DX10) — Single-channel mask"),
+        (FormatSetting::Bc5, "BC5 (DX10) — Normal map (RG)"),
         (FormatSetting::Bc7, "BC7 (DX10) — Highest quality"),
         (FormatSetting::Bgra8, "BGRA8 — Uncompressed 32-bit"),
         (FormatSetting::Rgba8, "RGBA8 — Uncompressed 32-bit"),
@@ -371,14 +576,38 @@ pub fn container_options() -> &'static [(ContainerSetting, &'static str)] {
 pub fn mipmap_options() -> &'static [(MipmapSetting, &'static str)] {
     &[
         (MipmapSetting::Full, "Full chain (auto downsamples)"),
+        (MipmapSetting::Max(8), "Up to 8 levels"),
+        (MipmapSetting::Max(4), "Up to 4 levels"),
+        (MipmapSetting::Max(2), "Up to 2 levels"),
         (MipmapSetting::None, "None (1 level only)"),
     ]
+}
+
+pub fn mipmap_label(value: MipmapSetting) -> String {
+    for (opt, lbl) in mipmap_options() {
+        if *opt == value {
+            return (*lbl).to_string();
+        }
+    }
+    match value {
+        MipmapSetting::Max(n) => format!("Up to {n} levels"),
+        _ => String::new(),
+    }
 }
 
 pub fn quality_options() -> &'static [(QualitySetting, &'static str)] {
     &[
         (QualitySetting::Quality, "Quality (Best PSNR)"),
+        (QualitySetting::Rdo, "Quality + RDO (Archive-friendly)"),
         (QualitySetting::Fast, "Fast (Quicker encode)"),
+    ]
+}
+
+pub fn alpha_options() -> &'static [(AlphaModeSetting, &'static str)] {
+    &[
+        (AlphaModeSetting::Straight, "Straight (Unpremul)"),
+        (AlphaModeSetting::Premultiplied, "Premultiplied"),
+        (AlphaModeSetting::Opaque, "Opaque (Force 255)"),
     ]
 }
 
@@ -388,6 +617,28 @@ pub fn option_label<T: PartialEq + Copy>(options: &[(T, &'static str)], value: T
         .find(|(opt, _)| *opt == value)
         .map(|(_, label)| *label)
         .unwrap_or("")
+}
+
+pub fn clamp_preview_pan(
+    canvas_w: i32,
+    canvas_h: i32,
+    src_w: u32,
+    src_h: u32,
+    zoom: PreviewZoom,
+    pan_x: i32,
+    pan_y: i32,
+) -> (i32, i32) {
+    let Some(scale) = zoom.scale_factor() else {
+        return (0, 0);
+    };
+    let disp_w = (src_w as i64).saturating_mul(scale as i64);
+    let disp_h = (src_h as i64).saturating_mul(scale as i64);
+    let max_x = ((disp_w - canvas_w.max(0) as i64).max(0) + 1) / 2;
+    let max_y = ((disp_h - canvas_h.max(0) as i64).max(0) + 1) / 2;
+    (
+        (pan_x as i64).clamp(-max_x, max_x) as i32,
+        (pan_y as i64).clamp(-max_y, max_y) as i32,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,6 +651,9 @@ pub fn blend_preview_canvas(
     palette: &ThemePalette,
     show_checkerboard: bool,
     zoom: PreviewZoom,
+    pan: (i32, i32),
+    channel_view: PreviewChannelView,
+    is_premultiplied: bool,
 ) {
     let mut target = CanvasTarget {
         pixels: dst_bgra,
@@ -419,62 +673,140 @@ pub fn blend_preview_canvas(
         return;
     }
 
-    let cw = canvas_rect.w as f64;
-    let ch = canvas_rect.h as f64;
-    let sw = src_w as f64;
-    let sh = src_h as f64;
-
-    let (draw_x, draw_y, draw_w, draw_h, crop_src_x, crop_src_y, crop_src_w, crop_src_h) =
-        match zoom {
-            PreviewZoom::Fit => {
-                let scale = (cw / sw).min(ch / sh);
-                let dw = (sw * scale).round().clamp(1.0, cw) as i32;
-                let dh = (sh * scale).round().clamp(1.0, ch) as i32;
-                let dx = canvas_rect.x + (canvas_rect.w - dw) / 2;
-                let dy = canvas_rect.y + (canvas_rect.h - dh) / 2;
-                (dx, dy, dw, dh, 0u32, 0u32, src_w, src_h)
-            }
-            PreviewZoom::Actual => {
-                let vis_w = (src_w as i32).min(canvas_rect.w);
-                let vis_h = (src_h as i32).min(canvas_rect.h);
-                let dx = canvas_rect.x + (canvas_rect.w - vis_w) / 2;
-                let dy = canvas_rect.y + (canvas_rect.h - vis_h) / 2;
-                let sx = ((src_w as i32 - vis_w) / 2).max(0) as u32;
-                let sy = ((src_h as i32 - vis_h) / 2).max(0) as u32;
-                (dx, dy, vis_w, vis_h, sx, sy, vis_w as u32, vis_h as u32)
-            }
-        };
-
     let cell_size = palette.checkerboard_size.max(2) as i32;
     let c1 = palette.checker1;
     let c2 = palette.checker2;
     let bg_solid = palette.preview_bg;
-    let downsample = crop_src_w > draw_w as u32 || crop_src_h > draw_h as u32;
+
+    let compose_pixel = |row: i32, col: i32, r: u8, g: u8, b: u8, a: u8| -> u32 {
+        if channel_view == PreviewChannelView::Alpha {
+            return RgbColor::new(a, a, a).to_bgra_u32();
+        }
+        let bg = if show_checkerboard {
+            let cx = col / cell_size;
+            let cy = row / cell_size;
+            if (cx + cy) % 2 == 0 {
+                c1
+            } else {
+                c2
+            }
+        } else {
+            bg_solid
+        };
+        if a == 255 && !is_premultiplied {
+            RgbColor::new(r, g, b).to_bgra_u32()
+        } else if a == 0 && !is_premultiplied {
+            bg.to_bgra_u32()
+        } else if is_premultiplied {
+            let inv = 255u16 - a as u16;
+            RgbColor::new(
+                (r as u16 + (bg.r as u16 * inv + 127) / 255).min(255) as u8,
+                (g as u16 + (bg.g as u16 * inv + 127) / 255).min(255) as u8,
+                (b as u16 + (bg.b as u16 * inv + 127) / 255).min(255) as u8,
+            )
+            .to_bgra_u32()
+        } else {
+            let av = a as u16;
+            let inv = 255 - av;
+            RgbColor::new(
+                ((r as u16 * av + bg.r as u16 * inv + 127) / 255) as u8,
+                ((g as u16 * av + bg.g as u16 * inv + 127) / 255) as u8,
+                ((b as u16 * av + bg.b as u16 * inv + 127) / 255) as u8,
+            )
+            .to_bgra_u32()
+        }
+    };
+
+    if let Some(scale) = zoom.scale_factor() {
+        let (clamped_x, clamped_y) = clamp_preview_pan(
+            canvas_rect.w,
+            canvas_rect.h,
+            src_w,
+            src_h,
+            zoom,
+            pan.0,
+            pan.1,
+        );
+        let disp_w = (src_w as i64 * scale as i64).min(i32::MAX as i64) as i32;
+        let disp_h = (src_h as i64 * scale as i64).min(i32::MAX as i64) as i32;
+
+        let (draw_x, draw_w, start_disp_x) = if disp_w <= canvas_rect.w {
+            (canvas_rect.x + (canvas_rect.w - disp_w) / 2, disp_w, 0i32)
+        } else {
+            let max_off = disp_w - canvas_rect.w;
+            let sx = (max_off / 2 - clamped_x).clamp(0, max_off);
+            (canvas_rect.x, canvas_rect.w, sx)
+        };
+        let (draw_y, draw_h, start_disp_y) = if disp_h <= canvas_rect.h {
+            (canvas_rect.y + (canvas_rect.h - disp_h) / 2, disp_h, 0i32)
+        } else {
+            let max_off = disp_h - canvas_rect.h;
+            let sy = (max_off / 2 - clamped_y).clamp(0, max_off);
+            (canvas_rect.y, canvas_rect.h, sy)
+        };
+
+        for row in 0..draw_h {
+            let py = draw_y + row;
+            if py < 0 || py >= canvas_h as i32 {
+                continue;
+            }
+            let sy = (((start_disp_y + row) as u32) / scale).min(src_h - 1);
+            let src_row_off = sy as usize * src_w as usize;
+            let dst_row = py as usize * canvas_w;
+
+            for col in 0..draw_w {
+                let px = draw_x + col;
+                if px < 0 || px >= canvas_w as i32 {
+                    continue;
+                }
+                let sx = (((start_disp_x + col) as u32) / scale).min(src_w - 1);
+                let idx = (src_row_off + sx as usize) * 4;
+                target.pixels[dst_row + px as usize] = compose_pixel(
+                    row,
+                    col,
+                    src_rgba[idx],
+                    src_rgba[idx + 1],
+                    src_rgba[idx + 2],
+                    src_rgba[idx + 3],
+                );
+            }
+        }
+        return;
+    }
+
+    // Fit mode
+    let cw = canvas_rect.w as f64;
+    let ch = canvas_rect.h as f64;
+    let sw = src_w as f64;
+    let sh = src_h as f64;
+    let scale = (cw / sw).min(ch / sh);
+    let draw_w = (sw * scale).round().clamp(1.0, cw) as i32;
+    let draw_h = (sh * scale).round().clamp(1.0, ch) as i32;
+    let draw_x = canvas_rect.x + (canvas_rect.w - draw_w) / 2;
+    let draw_y = canvas_rect.y + (canvas_rect.h - draw_h) / 2;
+    let downsample = src_w > draw_w as u32 || src_h > draw_h as u32;
 
     for row in 0..draw_h {
         let py = draw_y + row;
         if py < 0 || py >= canvas_h as i32 {
             continue;
         }
-        let sy0 = crop_src_y + ((row as u64 * crop_src_h as u64) / draw_h as u64) as u32;
+        let sy0 = ((row as u64 * src_h as u64) / draw_h as u64) as u32;
         let sy1 = if downsample {
-            (crop_src_y + (((row + 1) as u64 * crop_src_h as u64) / draw_h as u64) as u32)
-                .clamp(sy0 + 1, src_h)
+            (((row + 1) as u64 * src_h as u64) / draw_h as u64).clamp(sy0 as u64 + 1, src_h as u64)
+                as u32
         } else {
             (sy0 + 1).min(src_h)
         };
-
         let dst_row = py as usize * canvas_w;
-        let checker_y = row / cell_size;
 
         for col in 0..draw_w {
             let px = draw_x + col;
             if px < 0 || px >= canvas_w as i32 {
                 continue;
             }
-
-            let sx0 = crop_src_x + ((col as u64 * crop_src_w as u64) / draw_w as u64) as u32;
-            let (fg_r, fg_g, fg_b, fg_a) = if !downsample {
+            let sx0 = ((col as u64 * src_w as u64) / draw_w as u64) as u32;
+            let (r, g, b, a) = if !downsample {
                 let idx = ((sy0 as usize * src_w as usize) + sx0 as usize) * 4;
                 (
                     src_rgba[idx],
@@ -483,38 +815,11 @@ pub fn blend_preview_canvas(
                     src_rgba[idx + 3],
                 )
             } else {
-                let sx1 = (crop_src_x
-                    + (((col + 1) as u64 * crop_src_w as u64) / draw_w as u64) as u32)
-                    .clamp(sx0 + 1, src_w);
+                let sx1 = (((col + 1) as u64 * src_w as u64) / draw_w as u64)
+                    .clamp(sx0 as u64 + 1, src_w as u64) as u32;
                 sample_box_rgba(src_rgba, src_w, sx0, sy0, sx1, sy1)
             };
-
-            let bg = if show_checkerboard {
-                let checker_x = col / cell_size;
-                if (checker_x + checker_y) % 2 == 0 {
-                    c1
-                } else {
-                    c2
-                }
-            } else {
-                bg_solid
-            };
-
-            let out = if fg_a == 255 {
-                RgbColor::new(fg_r, fg_g, fg_b)
-            } else if fg_a == 0 {
-                bg
-            } else {
-                let a = fg_a as u16;
-                let inv = 255 - a;
-                RgbColor::new(
-                    ((fg_r as u16 * a + bg.r as u16 * inv + 127) / 255) as u8,
-                    ((fg_g as u16 * a + bg.g as u16 * inv + 127) / 255) as u8,
-                    ((fg_b as u16 * a + bg.b as u16 * inv + 127) / 255) as u8,
-                )
-            };
-
-            target.pixels[dst_row + px as usize] = out.to_bgra_u32();
+            target.pixels[dst_row + px as usize] = compose_pixel(row, col, r, g, b, a);
         }
     }
 }
@@ -575,11 +880,14 @@ pub fn format_summary_lines(
     plan: EncodePlan,
     output_bytes: Option<usize>,
     elapsed_ms: Option<u64>,
+    psnr_db: Option<f64>,
 ) -> Vec<String> {
     let fmt = match plan.format {
         TargetFormat::Dxt1 => "DXT1 (BC1)",
         TargetFormat::Dxt3 => "DXT3 (BC2)",
         TargetFormat::Dxt5 => "DXT5 (BC3)",
+        TargetFormat::Bc4 => "BC4",
+        TargetFormat::Bc5 => "BC5",
         TargetFormat::Bc7 => "BC7",
         TargetFormat::Bgra8 => "BGRA8",
         TargetFormat::Rgba8 => "RGBA8",
@@ -588,37 +896,50 @@ pub fn format_summary_lines(
         ContainerKind::D3d9 => "D3D9 FourCC",
         ContainerKind::Dx10 => "DX10 DXGI",
     };
-    let qual = match plan.quality {
-        EncodeQuality::Fast => "Fast",
-        _ => "Quality",
-    };
-    let alpha_label = if has_alpha && plan.format != TargetFormat::Dxt1 {
-        "Preserved"
-    } else if has_alpha {
-        "Cutout / dropped"
+    let srgb_tag = if plan.is_srgb { " · sRGB" } else { "" };
+
+    let qual = if plan.use_rdo {
+        "Quality + RDO"
+    } else if matches!(plan.quality, EncodeQuality::Fast) {
+        "Fast"
     } else {
-        "Opaque"
+        "Quality"
+    };
+    let alpha_label = match plan.alpha_mode {
+        AlphaMode::PreMultiplied => "Premult",
+        AlphaMode::Straight if has_alpha => "Straight",
+        AlphaMode::Opaque if has_alpha => "Dropped",
+        _ => "Opaque",
     };
 
     let mips_line = if plan.mipmap_levels <= 1 {
         "Mipmaps: 1 level (no chain)".to_string()
     } else {
-        format!("Mipmaps: {} levels ({src_w}×{src_h} → 1×1)", plan.mipmap_levels)
+        format!(
+            "Mipmaps: {} levels ({src_w}×{src_h} → 1×1)",
+            plan.mipmap_levels
+        )
+    };
+
+    let psnr_tag = match psnr_db {
+        Some(db) if db.is_infinite() => " · Lossless".to_string(),
+        Some(db) if db.is_finite() => format!(" · {db:.1} dB"),
+        _ => String::new(),
     };
 
     let out_line = match output_bytes {
         Some(bytes) => {
             let sz = format_byte_size(bytes);
             match elapsed_ms {
-                Some(ms) => format!("Output: {sz}  ({ms} ms)"),
-                None => format!("Output: {sz}"),
+                Some(ms) => format!("Output: {sz} ({ms} ms){psnr_tag}"),
+                None => format!("Output: {sz}{psnr_tag}"),
             }
         }
         None => "Output: Encoding preview...".to_string(),
     };
 
     vec![
-        format!("Encoding: {fmt}  ·  {cont}"),
+        format!("Encoding: {fmt}  ·  {cont}{srgb_tag}"),
         mips_line,
         format!("Quality: {qual}  ·  Alpha: {alpha_label}"),
         out_line,
@@ -729,7 +1050,6 @@ impl<'a> CanvasTarget<'a> {
             for px in x0..x1 {
                 let dx = ((px as f32 + 0.5) - cx).abs() - hw;
                 let dist = sd_rounded_box(dx, dy, rad);
-                // Inner 1px ring: dist in [-thick, 0]
                 let outer_cov = (0.5 - dist).clamp(0.0, 1.0);
                 let inner_cov = (0.5 - (dist + thick)).clamp(0.0, 1.0);
                 let ring = (outer_cov - inner_cov).clamp(0.0, 1.0);
@@ -755,6 +1075,11 @@ impl<'a> CanvasTarget<'a> {
             let line = Rect::new(rect.x + pad, rect.y + rect.h - 1, (rect.w - 2 * pad).max(0), 1);
             self.fill_rect(line, bot);
         }
+    }
+
+    pub fn draw_focus_ring(&mut self, rect: Rect, radius: f32, color: RgbColor) {
+        let outer = Rect::new(rect.x - 2, rect.y - 2, rect.w + 4, rect.h + 4);
+        self.stroke_rounded_rect(outer, radius + 2.0, 1.5, color);
     }
 
     pub fn draw_aa_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, half_w: f32, color: RgbColor) {

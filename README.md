@@ -1,43 +1,56 @@
-# Rusty DDS — ImageGlass 10 Native Codec Plugin
+# Rusty DDS (`v1.0.0`) — ImageGlass 10 Native Codec Plugin
 
-A pure-Rust native codec plugin (`ig_rusty_dds.dll`) that adds **.dds** export to **ImageGlass 10**'s **Save As** (`Ctrl+Shift+S`) dialog using [`rusty_dds`](https://github.com/Remade-With-Rust/rusty_dds), featuring an ImageGlass-themed interactive settings and live mipmap preview window.
+A pure-Rust native codec plugin (`ig_rusty_dds.dll`) that adds high-speed **.dds** decoding and **Save As** (`Ctrl+Shift+S`) encoding to **ImageGlass 10** using [`rusty_dds`](https://github.com/Remade-With-Rust/rusty_dds), featuring an ImageGlass-themed interactive export & live mipmap preview dialog.
+
+## Native DDS Viewing & Decoding
+
+Rusty DDS implements `IGCodecApi` static metadata and raster decoding (`priority = 200`):
+
+- **LDR & Uncompressed Formats:** Decodes legacy D3D9 (`DXT1`–`DXT5`, `ATI1`/`BC4U`, `ATI2`/`BC5U`, luminance, `BGRA8`/`RGBA8`) and DX10 formats (`BC1`–`BC5`, `BC7`, sRGB/linear variants) into `RGBA8`.
+- **HDR Formats:** Decodes `BC6H_UF16` / `BC6H_SF16` and floating-point DDS textures (`R16G16B16A16_FLOAT`, `R32G32B32A32_FLOAT`) directly to `RGBA_FLOAT16` with linear color space preservation.
+- **Cubemaps & Texture Arrays:** Exposes all faces and array slices as multi-frame images in ImageGlass.
+- **Premultiplied Alpha:** Automatically unpremultiplies DX10 `AlphaMode::PreMultiplied` textures for clean compositing.
 
 ## Interactive Export Dialog
 
-When saving any image as `.dds` in ImageGlass (unless `show_dialog = false` is configured), Rusty DDS opens a **Save DDS** dialog matching ImageGlass 10's `Kobe` dark / `Kobe-Light` theme and Windows accent color:
+When saving any image as `.dds` in ImageGlass (when `show_dialog = true`, or while holding **`Shift`** when `show_dialog = false`), Rusty DDS opens a modal **Save DDS** dialog themed dynamically from ImageGlass 10's active `igtheme.json` (`DarkTheme` / `LightTheme`), `CheckerboardSize`, and Windows accent color:
 
-- **Texture Format:** `DXT1 (BC1)`, `DXT3 (BC2)`, `DXT5 (BC3)`, `BC7 (DX10)`, `BGRA8`, `RGBA8`
-- **Header Container:** `D3D9 (Legacy FourCC)` vs `DX10 (Modern DXGI)` (auto-locked to `DX10` when `BC7` is selected)
-- **Mipmaps:** `Full chain` (automatic power-of-two chain down to `1×1`) or `None` (`1` level only)
-- **Encoder Quality:** `Quality (Best PSNR)` vs `Fast`
-- **Live Compressed Mipmap Preview:** Decodes the encoded DDS back via `rusty_dds` so you inspect actual block compression artifacts at each mip level (`<` / `>`, `Left` / `Right` keys, or mouse wheel over preview), toggle **Checkerboard** transparency, and switch between **Zoom: Fit** and **Zoom: 1:1**.
-- **Remember & skip dialog:** Checks and saves your chosen settings plus `show_dialog = false` into `dds_encoder.ini` for instant headless exports on future saves. Delete or edit `show_dialog = true` in `dds_encoder.ini` to bring the dialog back.
+- **Texture Format:** `DXT1 (BC1)`, `DXT3 (BC2)`, `DXT5 (BC3)`, `BC4 (DX10)`, `BC5 (DX10)`, `BC7 (DX10)`, `BGRA8`, `RGBA8`
+- **Header Container:** `D3D9 (Legacy FourCC)` or `DX10 (Modern DXGI)` (automatically locked to `DX10` for `BC4`, `BC5`, and `BC7`)
+- **Mipmaps:** `Full chain` (down to `1×1`), capped chains (`Up to 8`, `Up to 4`, `Up to 2` levels; or `max2..max16` in INI), or `None` (`1` level)
+- **Encoder Quality:** `Quality (Best PSNR)`, `Quality + RDO (Archive-friendly)`, or `Fast`
+- **Alpha Mode & Color Space:** `Straight`, `Premultiplied`, or `Opaque` (on alpha-capable formats) plus `sRGB` toggle (on `DX10` color formats)
+- **Quality Metrics & Live Preview:**
+  - Shows output byte size, encode duration, and **Mip 0 PSNR (dB / Lossless)** in the summary card.
+  - Step mips (`<` / `>`, `Left` / `Right`, or mouse wheel over canvas).
+  - Toggle **Alpha** (`A`) channel grayscale view, **Orig** (`O`) source comparison, and **Checker** transparency background.
+  - Cycle zoom **Fit / 1:1 / 2:1 / 4:1** (`Z`, `Ctrl+Wheel`, or double-click preview canvas) and **click-drag to pan** when zoomed in.
+  - Full keyboard accessibility (`Tab` / `Shift+Tab` focus ring, `Space`, `Enter`, `Esc`) and Per-Monitor DPI v2 support with persisted window position/size (`bounds`).
+- **Remember & skip dialog:** Saves your selected settings with `show_dialog = false` into `dds_encoder.ini`. Hold **`Shift`** while saving, or set `show_dialog = true`, to reopen the dialog later.
 
 ## Smart Auto Defaults (`Reset to Auto`)
 
-- **Saving from an existing `.dds` file:** Reads the source `.dds` header and pre-selects its container (`D3D9` vs `DX10`), compression (`DXT1`, `DXT3`, `DXT5`, `BC7`, or `BGRA8`/`RGBA8`), and mipmap mode. If a `DXT1` source gained transparent pixels, it automatically upgrades to `DXT5`.
-- **Saving from PNG / JPG / TGA / clipboard / selection:** Pre-selects a **legacy D3D9 FourCC `.dds`** with a full mipmap chain—**`DXT1`** when all pixels are opaque (`alpha == 255`), or **`DXT5`** when any pixel has transparency.
+- **Saving from an existing `.dds` file:** Reads the source `.dds` header (`D3D9` vs `DX10`, `DXT1`/`DXT3`/`DXT5`/`BC4`/`BC5`/`BC7`/`BGRA8`/`RGBA8`, `sRGB`, `AlphaMode`, mipmap presence) and pre-selects matching settings—automatically upgrading `DXT1` to `DXT5` if transparent pixels were introduced.
+- **Saving from PNG / JPG / TGA / clipboard / selection:** Pre-selects **D3D9 FourCC** with full mipmaps—`DXT1` when all pixels are opaque (`alpha == 255`), or `DXT5` when transparency is present.
 
-## Optional configuration (`dds_encoder.ini`)
+## Optional Configuration (`dds_encoder.ini`)
 
-Stored at `%LocalAppData%\ImageGlass\_plugins\Plugin_RustyDds\dds_encoder.ini`:
+Stored at `%LocalAppData%\ImageGlass\_plugins\Plugin_RustyDds\dds_encoder.ini` (see [`dds_encoder.ini.example`](dds_encoder.ini.example)):
 
 ```ini
-# format = auto | dxt1 | dxt3 | dxt5 | bc7 | rgba8 | bgra8
-format = auto
-
-# container = auto | d3d9 | dx10
-container = auto
-
-# mipmaps = auto | full | none
-mipmaps = auto
-
-# quality = auto | quality | fast
-quality = auto
-
-# show_dialog = true | false
-show_dialog = true
+format = auto       # auto | dxt1 | dxt3 | dxt5 | bc4 | bc5 | bc7 | rgba8 | bgra8
+container = auto    # auto | d3d9 | dx10
+mipmaps = auto      # auto | full | max8 | max4 | max2 | none  (max2..max16)
+quality = auto      # auto | quality | rdo | fast
+srgb = auto         # auto | linear | srgb
+alpha = auto        # auto | straight | premultiplied | opaque
+show_dialog = true  # true | false (hold Shift while saving to override once)
 ```
+
+## Known Limitations
+
+- **Canceling Save in ImageGlass 10:** Clicking **Cancel** (or pressing `Esc`) returns `IGStatus::Canceled` cleanly without creating or modifying the target `.dds` file. However, `ImageGlass.exe` (`10.1.0.1128`) currently treats any `Canceled` status returned by a save codec as an error (`"Could not save image — IGE: 'Rusty DDS' could not write the image. codec returned Canceled"`) because ImageGlass's own internal `CancellationToken` was not signaled, and there is no host API for a plugin to cancel the save silently.
+- **DXT1 (BC1) 1-bit Alpha:** `rusty_dds 0.11.6` encodes BC1 in 4-color opaque mode, so `DXT1` exports opaque RGB; select `DXT3`, `DXT5`, `BC7`, `BGRA8`, or `RGBA8` when preserving alpha.
 
 ## Build & Test
 
@@ -53,4 +66,4 @@ cargo build --release
 .\package.ps1 -Install
 ```
 
-Or manually via **ImageGlass → Settings → Plugins → Add** selecting `dist\ig_rusty_dds_win-x64.igplugin.zip`. After any rebuild of `ig_rusty_dds.dll`, ImageGlass verifies the new SHA-256 hash—open **Settings → Plugins** and click **Rusty DDS → Trust and enable** once to activate the updated DLL.
+Or install manually via **ImageGlass -> Settings -> Plugins -> Add** using `dist\ig_rusty_dds_win-x64.igplugin.zip`. Whenever `ig_rusty_dds.dll` is rebuilt, ImageGlass re-verifies its SHA-256 hash—open **Settings -> Plugins** and click **Rusty DDS -> Trust and enable** once to activate the updated build.

@@ -30,6 +30,8 @@ pub enum DialogOutcome {
     Error(IGStatus),
 }
 
+pub use win32_ui::ModalOwnerGuard;
+
 pub fn show_export_dialog(input: &DialogInput<'_>) -> DialogOutcome {
     #[cfg(windows)]
     {
@@ -78,37 +80,77 @@ mod win32_ui {
         DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
-        VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+        EnableWindow, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, TrackMouseEvent,
+        TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
+        VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
         GetClientRect, GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UnregisterClassW,
-        CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, GWLP_USERDATA, GW_OWNER, HTCLIENT, HWND_TOP,
-        IDC_ARROW, IDC_HAND, MINMAXINFO, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_ACTION, WA_INACTIVE, WM_ACTIVATE,
-        WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-        WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-        WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+        LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        TranslateMessage, UnregisterClassW, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT,
+        GWLP_USERDATA, GW_OWNER, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_SIZEALL, MINMAXINFO,
+        MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+        SYSTEM_PARAMETERS_INFO_ACTION, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
+        WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+        WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
 
     use super::{DialogInput, DialogOutcome};
     use crate::abi::{status, IGStatus};
-    use crate::config::{ContainerSetting, EncoderConfig, FormatSetting};
+    use crate::config::{
+        AlphaModeSetting, ColorSpaceSetting, ContainerSetting, DialogBounds, EncoderConfig,
+        FormatSetting,
+    };
     use crate::dds_encode::{
-        decode_mip_rgba8, encode_rgba_with_plan, resolve_encode_plan, EncodePlan,
+        compute_mip0_psnr_db, decode_mip_rgba8, encode_rgba_with_plan, resolve_encode_plan,
+        EncodePlan,
     };
     use crate::theme::{load_theme, RgbColor, ThemePalette};
     use crate::ui_layout::{
-        blend_preview_canvas, container_options, format_options, format_summary_lines,
-        mipmap_options, option_label, quality_options, scale_dip, CanvasTarget, ControlId,
-        DialogLayout, DialogSettingsState, PreviewZoom, Rect,
+        alpha_options, blend_preview_canvas, clamp_preview_pan, container_options, format_options,
+        format_summary_lines, mipmap_label, mipmap_options, option_label, quality_options,
+        scale_dip, CanvasTarget, ControlId, DialogLayout, DialogSettingsState,
+        PreviewChannelView, PreviewZoom, Rect,
     };
+
+    pub struct ModalOwnerGuard {
+        owner: HWND,
+        was_enabled: bool,
+    }
+
+    impl ModalOwnerGuard {
+        /// # Safety
+        /// Caller must ensure `owner` is either null or a valid window handle.
+        pub unsafe fn acquire(owner: HWND) -> Self {
+            if owner.is_null() {
+                return Self {
+                    owner,
+                    was_enabled: false,
+                };
+            }
+            let was_enabled = IsWindowEnabled(owner) != 0;
+            if was_enabled {
+                EnableWindow(owner, 0);
+            }
+            Self { owner, was_enabled }
+        }
+    }
+
+    impl Drop for ModalOwnerGuard {
+        fn drop(&mut self) {
+            if !self.owner.is_null() && self.was_enabled {
+                unsafe {
+                    EnableWindow(self.owner, 1);
+                }
+            }
+        }
+    }
 
     const WM_MOUSELEAVE_CONST: u32 = 0x02A3;
     const WM_APP_ENCODE_DONE: u32 = 0x8001;
@@ -337,6 +379,7 @@ mod win32_ui {
         Container,
         Mipmaps,
         Quality,
+        Alpha,
     }
 
     impl PopupKind {
@@ -346,6 +389,7 @@ mod win32_ui {
                 ControlId::ContainerDropdown => Some(Self::Container),
                 ControlId::MipmapsDropdown => Some(Self::Mipmaps),
                 ControlId::QualityDropdown => Some(Self::Quality),
+                ControlId::AlphaDropdown => Some(Self::Alpha),
                 _ => None,
             }
         }
@@ -356,6 +400,7 @@ mod win32_ui {
                 Self::Container => ControlId::ContainerDropdown,
                 Self::Mipmaps => ControlId::MipmapsDropdown,
                 Self::Quality => ControlId::QualityDropdown,
+                Self::Alpha => ControlId::AlphaDropdown,
             }
         }
     }
@@ -399,6 +444,9 @@ mod win32_ui {
         main_hwnd: HWND,
         hovered: Option<ControlId>,
         pressed: Option<ControlId>,
+        focused: Option<ControlId>,
+        dragging_pan: bool,
+        drag_last: (i32, i32),
         tracking_main_leave: bool,
         tracking_popup_leave: bool,
         active_gen: u64,
@@ -408,6 +456,9 @@ mod win32_ui {
         latest_outcome: Arc<Mutex<Option<WorkerOutcome>>>,
         ready_preview: Option<EncodedPreview>,
         mip_cache: HashMap<u32, (Vec<u8>, u32, u32)>,
+        latest_psnr_db: Option<f64>,
+        last_error: Option<String>,
+        captured_bounds: Option<DialogBounds>,
         pending_save: bool,
         hwnd_destroyed: bool,
         outcome: Option<DialogOutcome>,
@@ -415,6 +466,93 @@ mod win32_ui {
     }
 
     impl<'a> DialogController<'a> {
+        fn save_enabled(&self) -> bool {
+            self.last_error.is_none()
+        }
+
+        fn is_control_enabled(&self, id: ControlId) -> bool {
+            match id {
+                ControlId::ContainerDropdown => self.state.is_container_enabled(),
+                ControlId::AlphaDropdown => self.state.is_alpha_enabled(),
+                ControlId::SrgbCheck => self.state.is_srgb_enabled(),
+                ControlId::SaveBtn => self.save_enabled(),
+                _ => true,
+            }
+        }
+
+        fn hit_test_ctrl(&self, x: i32, y: i32) -> Option<ControlId> {
+            self.layout.hit_test_state(
+                x,
+                y,
+                self.state.is_container_enabled(),
+                self.state.is_alpha_enabled(),
+                self.state.is_srgb_enabled(),
+                self.save_enabled(),
+            )
+        }
+
+        fn clamp_current_pan(&mut self) {
+            let (mw, mh) = mip_dims(self.input.width, self.input.height, self.state.selected_mip);
+            let inner = self.layout.preview_canvas.inset(1, 1);
+            self.state.pan = clamp_preview_pan(
+                inner.w,
+                inner.h,
+                mw,
+                mh,
+                self.state.zoom,
+                self.state.pan.0,
+                self.state.pan.1,
+            );
+        }
+
+        fn cycle_focus(&mut self, reverse: bool) {
+            let order = DialogLayout::tab_order(
+                self.state.is_container_enabled(),
+                self.state.is_alpha_enabled(),
+                self.state.is_srgb_enabled(),
+                self.save_enabled(),
+            );
+            if order.is_empty() {
+                self.focused = None;
+                return;
+            }
+            let next_idx = match self.focused.and_then(|f| order.iter().position(|c| *c == f)) {
+                Some(idx) if reverse => (idx + order.len() - 1) % order.len(),
+                Some(idx) => (idx + 1) % order.len(),
+                None if reverse => order.len() - 1,
+                None => 0,
+            };
+            self.focused = Some(order[next_idx]);
+        }
+
+        fn capture_window_bounds(&mut self) {
+            if self.main_hwnd.is_null() {
+                return;
+            }
+            if unsafe { IsIconic(self.main_hwnd) } != 0 || unsafe { IsZoomed(self.main_hwnd) } != 0
+            {
+                return;
+            }
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(self.main_hwnd, &mut rc) } != 0 {
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                if w >= 540 && h >= 420 {
+                    self.captured_bounds = Some(DialogBounds {
+                        x: rc.left,
+                        y: rc.top,
+                        w,
+                        h,
+                    });
+                }
+            }
+        }
+
         fn current_plan_for(&self) -> EncodePlan {
             resolve_encode_plan(
                 self.input.width,
@@ -433,7 +571,10 @@ mod win32_ui {
                 .state
                 .selected_mip
                 .min(self.plan.mipmap_levels.saturating_sub(1));
+            self.clamp_current_pan();
             self.mip_cache.clear();
+            self.last_error = None;
+            self.latest_psnr_db = None;
             self.active_gen += 1;
             self.job_gen.store(self.active_gen, Ordering::SeqCst);
 
@@ -463,6 +604,7 @@ mod win32_ui {
         }
 
         fn finish(&mut self, outcome: DialogOutcome) {
+            self.capture_window_bounds();
             if self.outcome.is_none() {
                 self.outcome = Some(outcome);
             }
@@ -474,11 +616,17 @@ mod win32_ui {
         }
 
         fn try_complete_save(&mut self) {
+            if !self.save_enabled() {
+                return;
+            }
+            self.capture_window_bounds();
             if let Some(preview) = &self.ready_preview {
                 if preview.generation == self.active_gen {
                     let bytes = preview.bytes.clone();
                     let updated_config = if self.state.remember_and_skip {
-                        Some(self.state.to_encoder_config(false))
+                        let mut cfg = self.state.to_encoder_config(false);
+                        cfg.dialog_bounds = self.captured_bounds;
+                        Some(cfg)
                     } else {
                         None
                     };
@@ -551,6 +699,18 @@ mod win32_ui {
                         .collect();
                     (list, sel)
                 }
+                PopupKind::Alpha => {
+                    let opts = alpha_options();
+                    let sel = opts
+                        .iter()
+                        .position(|(v, _)| *v == self.state.alpha_mode)
+                        .unwrap_or(0);
+                    let list = opts
+                        .iter()
+                        .map(|(v, lbl)| (*lbl, *v == self.state.alpha_mode))
+                        .collect();
+                    (list, sel)
+                }
             }
         }
 
@@ -559,7 +719,7 @@ mod win32_ui {
                 self.close_popup();
                 return;
             }
-            if kind == PopupKind::Container && !self.state.is_container_enabled() {
+            if !self.is_control_enabled(kind.to_control()) {
                 return;
             }
             if self.popup.hwnd.is_null() {
@@ -625,8 +785,12 @@ mod win32_ui {
                 PopupKind::Format => {
                     if let Some((val, _)) = format_options().get(index) {
                         if self.state.format != *val {
+                            let prev_alpha = self.state.is_alpha_enabled();
                             self.state.format = *val;
-                            if *val == FormatSetting::Bc7 {
+                            if matches!(
+                                *val,
+                                FormatSetting::Bc4 | FormatSetting::Bc5 | FormatSetting::Bc7
+                            ) {
                                 self.state.container = ContainerSetting::Dx10;
                             } else if self.state.container == ContainerSetting::Dx10
                                 && matches!(
@@ -635,6 +799,14 @@ mod win32_ui {
                                 )
                             {
                                 self.state.container = ContainerSetting::D3d9;
+                            }
+                            if !prev_alpha
+                                && self.state.is_alpha_enabled()
+                                && self.state.alpha_mode == AlphaModeSetting::Opaque
+                                && self.input.has_real_alpha
+                                && self.input.preserve_alpha
+                            {
+                                self.state.alpha_mode = AlphaModeSetting::Straight;
                             }
                             changed = true;
                         }
@@ -664,6 +836,14 @@ mod win32_ui {
                         }
                     }
                 }
+                PopupKind::Alpha => {
+                    if let Some((val, _)) = alpha_options().get(index) {
+                        if self.state.alpha_mode != *val {
+                            self.state.alpha_mode = *val;
+                            changed = true;
+                        }
+                    }
+                }
             }
             self.close_popup();
             if changed {
@@ -685,8 +865,11 @@ mod win32_ui {
             let keep_checker = self.state.show_checkerboard;
             let keep_zoom = self.state.zoom;
             let keep_rem = self.state.remember_and_skip;
-            self.state =
-                DialogSettingsState::from_resolved(auto_plan, self.input.initial_config, keep_checker);
+            self.state = DialogSettingsState::from_resolved(
+                auto_plan,
+                EncoderConfig::default(),
+                keep_checker,
+            );
             self.state.zoom = keep_zoom;
             self.state.remember_and_skip = keep_rem;
             self.pending_save = false;
@@ -698,6 +881,7 @@ mod win32_ui {
             let next = (self.state.selected_mip as i32 + delta).clamp(0, max_mip) as u32;
             if next != self.state.selected_mip {
                 self.state.selected_mip = next;
+                self.clamp_current_pan();
                 self.invalidate_main();
             }
         }
@@ -707,9 +891,23 @@ mod win32_ui {
                 ControlId::FormatDropdown
                 | ControlId::ContainerDropdown
                 | ControlId::MipmapsDropdown
-                | ControlId::QualityDropdown => {
+                | ControlId::QualityDropdown
+                | ControlId::AlphaDropdown => {
                     if let Some(kind) = PopupKind::from_control(id) {
                         self.toggle_dropdown(kind);
+                    }
+                }
+                ControlId::SrgbCheck => {
+                    self.close_popup();
+                    if self.state.is_srgb_enabled() {
+                        self.state.color_space = if self.state.color_space == ColorSpaceSetting::Srgb
+                        {
+                            ColorSpaceSetting::Linear
+                        } else {
+                            ColorSpaceSetting::Srgb
+                        };
+                        self.pending_save = false;
+                        self.trigger_encode();
                     }
                 }
                 ControlId::PrevMipBtn => {
@@ -720,6 +918,19 @@ mod win32_ui {
                     self.close_popup();
                     self.step_mip(1);
                 }
+                ControlId::AlphaViewBtn => {
+                    self.close_popup();
+                    self.state.channel_view = match self.state.channel_view {
+                        PreviewChannelView::Rgba => PreviewChannelView::Alpha,
+                        PreviewChannelView::Alpha => PreviewChannelView::Rgba,
+                    };
+                    self.invalidate_main();
+                }
+                ControlId::CompareOrigBtn => {
+                    self.close_popup();
+                    self.state.show_original = !self.state.show_original;
+                    self.invalidate_main();
+                }
                 ControlId::CheckerboardBtn => {
                     self.close_popup();
                     self.state.show_checkerboard = !self.state.show_checkerboard;
@@ -727,10 +938,8 @@ mod win32_ui {
                 }
                 ControlId::ZoomToggleBtn => {
                     self.close_popup();
-                    self.state.zoom = match self.state.zoom {
-                        PreviewZoom::Fit => PreviewZoom::Actual,
-                        PreviewZoom::Actual => PreviewZoom::Fit,
-                    };
+                    self.state.zoom = self.state.zoom.next_cycle();
+                    self.clamp_current_pan();
                     self.invalidate_main();
                 }
                 ControlId::RememberSkipCheck => {
@@ -818,10 +1027,16 @@ mod win32_ui {
             let mip_slice_owned = self.mip_cache.get(&self.state.selected_mip);
 
             let cont_enabled = self.state.is_container_enabled();
+            let alpha_enabled = self.state.is_alpha_enabled();
+            let srgb_enabled = self.state.is_srgb_enabled();
+            let save_enabled = self.save_enabled();
+
             let fmt_btn = self.button_colors(ControlId::FormatDropdown, true);
             let cont_btn = self.button_colors(ControlId::ContainerDropdown, cont_enabled);
             let mip_btn = self.button_colors(ControlId::MipmapsDropdown, true);
             let qual_btn = self.button_colors(ControlId::QualityDropdown, true);
+            let alpha_btn = self.button_colors(ControlId::AlphaDropdown, alpha_enabled);
+            let srgb_btn = self.button_colors(ControlId::SrgbCheck, srgb_enabled);
             let prev_btn = self.button_colors(
                 ControlId::PrevMipBtn,
                 self.state.selected_mip > 0,
@@ -830,22 +1045,41 @@ mod win32_ui {
                 ControlId::NextMipBtn,
                 self.state.selected_mip + 1 < self.plan.mipmap_levels,
             );
+            let alpha_view_btn = self.button_colors(ControlId::AlphaViewBtn, true);
+            let compare_btn = self.button_colors(ControlId::CompareOrigBtn, true);
             let chk_btn = self.button_colors(ControlId::CheckerboardBtn, true);
             let zoom_btn = self.button_colors(ControlId::ZoomToggleBtn, true);
             let reset_btn = self.button_colors(ControlId::ResetAutoBtn, true);
             let cancel_btn = self.button_colors(ControlId::CancelBtn, true);
 
-            let save_bg = if self.pressed == Some(ControlId::SaveBtn) {
-                self.palette.accent_pressed
+            let save_colors = if !save_enabled {
+                (self.palette.control_disabled, self.palette.border, None)
+            } else if self.pressed == Some(ControlId::SaveBtn) {
+                (
+                    self.palette.accent_pressed,
+                    self.palette.accent_pressed,
+                    None,
+                )
             } else if self.hovered == Some(ControlId::SaveBtn) {
-                self.palette.accent_hover
+                (self.palette.accent_hover, self.palette.accent_hover, None)
             } else {
-                self.palette.accent
+                (self.palette.accent, self.palette.accent, None)
             };
 
             let lay = self.layout;
             let pal = self.palette;
             let dpi = self.dpi;
+            let toggle_style = |active: bool, base: (RgbColor, RgbColor, Option<RgbColor>)| {
+                if active {
+                    (pal.accent.lerp(pal.control_bg, 0.72), pal.accent, base.2)
+                } else {
+                    base
+                }
+            };
+            let focused_ctrl = self.focused.filter(|id| self.is_control_enabled(*id));
+            let srgb_checked = self.state.effective_srgb();
+            let alpha_view_active = self.state.channel_view == PreviewChannelView::Alpha;
+            let compare_active = self.state.show_original;
 
             {
                 let Some(mut canvas) = self.main_dib.as_canvas() else {
@@ -867,6 +1101,7 @@ mod win32_ui {
                     (lay.container_box, cont_btn),
                     (lay.mipmaps_box, mip_btn),
                     (lay.quality_box, qual_btn),
+                    (lay.alpha_box, alpha_btn),
                 ] {
                     canvas.draw_fluent_control(rect, rad_ctrl, colors.0, colors.1, colors.2);
                     let chev = Rect::new(rect.x + rect.w - scale_dip(28, dpi), rect.y, scale_dip(22, dpi), rect.h);
@@ -877,12 +1112,38 @@ mod win32_ui {
                     );
                 }
 
+                // Compact sRGB toggle control
+                canvas.draw_fluent_control(lay.srgb_check, rad_ctrl, srgb_btn.0, srgb_btn.1, srgb_btn.2);
+                let srgb_box_sz = scale_dip(15, dpi);
+                let srgb_box_rect = Rect::new(
+                    lay.srgb_check.x + scale_dip(9, dpi),
+                    lay.srgb_check.y + (lay.srgb_check.h - srgb_box_sz) / 2,
+                    srgb_box_sz,
+                    srgb_box_sz,
+                );
+                if srgb_checked {
+                    canvas.fill_rounded_rect(srgb_box_rect, scale_dip(3, dpi) as f32, pal.accent);
+                    canvas.draw_checkmark(srgb_box_rect, pal.accent_text, dpi);
+                } else {
+                    let sb_border = if srgb_enabled { pal.text_secondary } else { pal.text_disabled };
+                    canvas.stroke_rounded_rect(srgb_box_rect, scale_dip(3, dpi) as f32, 1.0, sb_border);
+                }
+
                 // Summary card
+                let card_border = if self.last_error.is_some() {
+                    if pal.is_dark {
+                        RgbColor::new(220, 96, 92)
+                    } else {
+                        RgbColor::new(196, 43, 28)
+                    }
+                } else {
+                    pal.border
+                };
                 canvas.draw_fluent_control(
                     lay.summary_card,
                     rad_card,
                     pal.card_bg,
-                    pal.border,
+                    card_border,
                     None,
                 );
 
@@ -907,27 +1168,38 @@ mod win32_ui {
                     dpi,
                 );
 
-                let chk_fill = if self.state.show_checkerboard {
-                    pal.accent.lerp(pal.control_bg, 0.72)
-                } else {
-                    chk_btn.0
-                };
-                let chk_border = if self.state.show_checkerboard {
-                    pal.accent
-                } else {
-                    chk_btn.1
-                };
-                canvas.draw_fluent_control(lay.checkerboard_btn, rad_ctrl, chk_fill, chk_border, chk_btn.2);
+                for (rect, active, base) in [
+                    (lay.alpha_view_btn, alpha_view_active, alpha_view_btn),
+                    (lay.compare_btn, compare_active, compare_btn),
+                    (lay.checkerboard_btn, self.state.show_checkerboard, chk_btn),
+                ] {
+                    let st = toggle_style(active, base);
+                    canvas.draw_fluent_control(rect, rad_ctrl, st.0, st.1, st.2);
+                }
                 canvas.draw_fluent_control(lay.zoom_btn, rad_ctrl, zoom_btn.0, zoom_btn.1, zoom_btn.2);
 
                 // Preview canvas
                 let inner_canvas = lay.preview_canvas.inset(1, 1);
-                let mip_arg = if let Some((buf, w, h)) = mip_slice_owned {
-                    Some((buf.as_slice(), *w, *h))
+                let (mip_arg, is_premult_preview, showing_orig) = if self.state.show_original {
+                    (
+                        Some((self.input.rgba, self.input.width, self.input.height)),
+                        false,
+                        true,
+                    )
+                } else if let Some((buf, w, h)) = mip_slice_owned {
+                    (
+                        Some((buf.as_slice(), *w, *h)),
+                        self.plan.alpha_mode == rusty_dds::AlphaMode::PreMultiplied,
+                        false,
+                    )
                 } else if !encoded_ready && self.state.selected_mip == 0 {
-                    Some((self.input.rgba, self.input.width, self.input.height))
+                    (
+                        Some((self.input.rgba, self.input.width, self.input.height)),
+                        false,
+                        false,
+                    )
                 } else {
-                    None
+                    (None, false, false)
                 };
                 blend_preview_canvas(
                     canvas.pixels,
@@ -938,6 +1210,9 @@ mod win32_ui {
                     &pal,
                     self.state.show_checkerboard,
                     self.state.zoom,
+                    self.state.pan,
+                    self.state.channel_view,
+                    is_premult_preview,
                 );
                 canvas.stroke_rounded_rect(lay.preview_canvas, 4.0, 1.0, pal.border);
 
@@ -969,8 +1244,14 @@ mod win32_ui {
 
                 // Footer buttons
                 canvas.draw_fluent_control(lay.reset_btn, rad_ctrl, reset_btn.0, reset_btn.1, reset_btn.2);
-                canvas.draw_fluent_control(lay.save_btn, rad_ctrl, save_bg, save_bg, None);
+                canvas.draw_fluent_control(lay.save_btn, rad_ctrl, save_colors.0, save_colors.1, save_colors.2);
                 canvas.draw_fluent_control(lay.cancel_btn, rad_ctrl, cancel_btn.0, cancel_btn.1, cancel_btn.2);
+
+                // Keyboard focus indicator
+                if let Some(foc) = focused_ctrl {
+                    canvas.draw_focus_ring(lay.rect_for(foc), rad_ctrl, pal.accent);
+                }
+                let _ = showing_orig;
             }
 
             // GDI ClearType text pass directly over DIB DC
@@ -997,8 +1278,14 @@ mod win32_ui {
 
             let fmt_text = option_label(format_options(), self.state.format);
             let cont_text = option_label(container_options(), self.state.effective_container());
-            let mip_text = option_label(mipmap_options(), self.state.mipmaps);
+            let mip_text = mipmap_label(self.state.mipmaps);
             let qual_text = option_label(quality_options(), self.state.quality);
+            let eff_alpha = if alpha_enabled {
+                self.state.alpha_mode
+            } else {
+                AlphaModeSetting::Opaque
+            };
+            let alpha_text = option_label(alpha_options(), eff_alpha);
 
             for (lbl_rect, lbl, val_rect, val, enabled) in [
                 (lay.format_label, "Texture Format", lay.format_box, fmt_text, true),
@@ -1009,8 +1296,9 @@ mod win32_ui {
                     cont_text,
                     cont_enabled,
                 ),
-                (lay.mipmaps_label, "Mipmaps", lay.mipmaps_box, mip_text, true),
+                (lay.mipmaps_label, "Mipmaps", lay.mipmaps_box, mip_text.as_str(), true),
                 (lay.quality_label, "Encoder Quality", lay.quality_box, qual_text, true),
+                (lay.alpha_label, "Alpha Mode", lay.alpha_box, alpha_text, alpha_enabled),
             ] {
                 draw_text_w(
                     hdc,
@@ -1036,6 +1324,29 @@ mod win32_ui {
                 );
             }
 
+            draw_text_w(
+                hdc,
+                self.fonts.label,
+                lay.srgb_label,
+                "Color",
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let srgb_text_rect = Rect::new(
+                lay.srgb_check.x + scale_dip(29, dpi),
+                lay.srgb_check.y,
+                (lay.srgb_check.w - scale_dip(34, dpi)).max(10),
+                lay.srgb_check.h,
+            );
+            draw_text_w(
+                hdc,
+                self.fonts.body,
+                srgb_text_rect,
+                "sRGB",
+                if srgb_enabled { pal.text_primary } else { pal.text_disabled },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
             // Summary card text lines
             let lines = format_summary_lines(
                 self.input.width,
@@ -1044,9 +1355,15 @@ mod win32_ui {
                 self.plan,
                 output_stats.map(|(b, _)| b),
                 output_stats.map(|(_, ms)| ms),
+                self.latest_psnr_db,
             );
             let card_in = lay.summary_card.inset(scale_dip(14, dpi), scale_dip(10, dpi));
             let line_h = ((card_in.h - scale_dip(4, dpi)) / 4).max(scale_dip(17, dpi));
+            let err_col = if pal.is_dark {
+                RgbColor::new(255, 138, 128)
+            } else {
+                RgbColor::new(196, 43, 28)
+            };
             for (idx, line) in lines.iter().enumerate() {
                 let row_rect = Rect::new(
                     card_in.x,
@@ -1054,12 +1371,22 @@ mod win32_ui {
                     card_in.w,
                     line_h,
                 );
-                let col = if idx == 0 { pal.text_primary } else { pal.text_secondary };
+                let (txt, col) = if idx == 3 {
+                    if let Some(err) = &self.last_error {
+                        (err.as_str(), err_col)
+                    } else {
+                        (line.as_str(), pal.text_secondary)
+                    }
+                } else if idx == 0 {
+                    (line.as_str(), pal.text_primary)
+                } else {
+                    (line.as_str(), pal.text_secondary)
+                };
                 draw_text_w(
                     hdc,
                     self.fonts.small,
                     row_rect,
-                    line,
+                    txt,
                     col,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
@@ -1076,45 +1403,68 @@ mod win32_ui {
                 pal.text_primary,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            draw_text_w(
-                hdc,
-                self.fonts.small,
-                lay.checkerboard_btn,
-                "Checkerboard",
-                if self.state.show_checkerboard { pal.text_primary } else { pal.text_secondary },
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            let zoom_lbl = match self.state.zoom {
-                PreviewZoom::Fit => "Zoom: Fit",
-                PreviewZoom::Actual => "Zoom: 1:1",
-            };
+            for (rect, label, active) in [
+                (lay.alpha_view_btn, "Alpha", alpha_view_active),
+                (lay.compare_btn, "Orig", compare_active),
+                (lay.checkerboard_btn, "Checker", self.state.show_checkerboard),
+            ] {
+                draw_text_w(
+                    hdc,
+                    self.fonts.small,
+                    rect,
+                    label,
+                    if active { pal.text_primary } else { pal.text_secondary },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
             draw_text_w(
                 hdc,
                 self.fonts.small,
                 lay.zoom_btn,
-                zoom_lbl,
+                self.state.zoom.label(),
                 pal.text_primary,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
             // Preview status strip
-            let status_msg = if encoded_ready {
+            let (status_msg, status_col) = if let Some(err) = &self.last_error {
+                (err.clone(), err_col)
+            } else if compare_active {
+                (
+                    format!(
+                        "Comparing Original source ({}×{}) · Press O or click Orig for DDS preview",
+                        self.input.width, self.input.height
+                    ),
+                    pal.text_primary,
+                )
+            } else if encoded_ready {
                 let (bytes, ms) = output_stats.unwrap_or((0, 0));
-                format!(
-                    "Live compressed preview · Showing Mip {} of {} ({mw}×{mh}) · {} · {ms} ms",
-                    self.state.selected_mip + 1,
-                    self.plan.mipmap_levels,
-                    crate::ui_layout::format_byte_size(bytes)
+                let pan_hint = if self.state.zoom != PreviewZoom::Fit {
+                    " · Drag to pan"
+                } else {
+                    ""
+                };
+                (
+                    format!(
+                        "Live compressed preview · Mip {} of {} ({mw}×{mh}) · {} · {ms} ms{pan_hint}",
+                        self.state.selected_mip + 1,
+                        self.plan.mipmap_levels,
+                        crate::ui_layout::format_byte_size(bytes)
+                    ),
+                    pal.text_secondary,
                 )
             } else {
-                "Encoding compressed preview on background thread...".to_string()
+                (
+                    "Encoding compressed preview on background thread...".to_string(),
+                    pal.text_secondary,
+                )
             };
             draw_text_w(
                 hdc,
                 self.fonts.small,
                 lay.preview_status,
                 &status_msg,
-                pal.text_secondary,
+                status_col,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
@@ -1147,7 +1497,7 @@ mod win32_ui {
                 self.fonts.label,
                 lay.save_btn,
                 save_lbl,
-                pal.accent_text,
+                if save_enabled { pal.accent_text } else { pal.text_disabled },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             draw_text_w(
@@ -1352,10 +1702,14 @@ mod win32_ui {
             bottom: 0,
         };
         if GetWindowRect(hwnd, &mut rc) != 0 {
-            let area = (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64;
-            if area > data.best_area {
-                data.best_area = area;
-                data.best_hwnd = hwnd;
+            let rw = rc.right - rc.left;
+            let rh = rc.bottom - rc.top;
+            if rw >= 120 && rh >= 120 {
+                let area = rw as i64 * rh as i64;
+                if area > data.best_area {
+                    data.best_area = area;
+                    data.best_hwnd = hwnd;
+                }
             }
         }
         1
@@ -1402,7 +1756,7 @@ mod win32_ui {
         if msg == WM_NCCREATE {
             let cs = &*(lparam as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return 1;
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogController<'static>;
@@ -1419,8 +1773,8 @@ mod win32_ui {
             WM_ERASEBKGND => 1,
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
-                mmi.ptMinTrackSize.x = scale_dip(700, ctrl.dpi);
-                mmi.ptMinTrackSize.y = scale_dip(500, ctrl.dpi);
+                mmi.ptMinTrackSize.x = scale_dip(740, ctrl.dpi);
+                mmi.ptMinTrackSize.y = scale_dip(540, ctrl.dpi);
                 0
             }
             WM_SIZE => {
@@ -1429,6 +1783,7 @@ mod win32_ui {
                 if w > 0 && h > 0 {
                     ctrl.close_popup();
                     ctrl.layout = DialogLayout::compute(w, h, ctrl.dpi);
+                    ctrl.clamp_current_pan();
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -1437,6 +1792,7 @@ mod win32_ui {
                 let new_dpi = (wparam & 0xFFFF) as u32;
                 if new_dpi >= 96 {
                     ctrl.dpi = new_dpi;
+                    ctrl.fonts.ensure_dpi(new_dpi);
                     let suggested = &*(lparam as *const RECT);
                     ctrl.close_popup();
                     SetWindowPos(
@@ -1456,6 +1812,7 @@ mod win32_ui {
                     };
                     GetClientRect(hwnd, &mut cr);
                     ctrl.layout = DialogLayout::compute(cr.right, cr.bottom, ctrl.dpi);
+                    ctrl.clamp_current_pan();
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -1484,10 +1841,16 @@ mod win32_ui {
                 if (lparam & 0xFFFF) as u32 == HTCLIENT {
                     let mut pt = POINT { x: 0, y: 0 };
                     if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
-                        let hit = ctrl
-                            .layout
-                            .hit_test(pt.x, pt.y, ctrl.state.is_container_enabled());
-                        let cursor = if hit.is_some() { IDC_HAND } else { IDC_ARROW };
+                        let hit = ctrl.hit_test_ctrl(pt.x, pt.y);
+                        let cursor = if hit.is_some() {
+                            IDC_HAND
+                        } else if ctrl.layout.preview_canvas.contains(pt.x, pt.y)
+                            && ctrl.state.zoom != PreviewZoom::Fit
+                        {
+                            IDC_SIZEALL
+                        } else {
+                            IDC_ARROW
+                        };
                         SetCursor(LoadCursorW(null_mut(), cursor));
                         return 1;
                     }
@@ -1497,9 +1860,17 @@ mod win32_ui {
             WM_MOUSEMOVE => {
                 track_leave(hwnd, &mut ctrl.tracking_main_leave);
                 let (x, y) = signed_xy(lparam);
-                let next_hover = ctrl
-                    .layout
-                    .hit_test(x, y, ctrl.state.is_container_enabled());
+                if ctrl.dragging_pan {
+                    let dx = x - ctrl.drag_last.0;
+                    let dy = y - ctrl.drag_last.1;
+                    ctrl.drag_last = (x, y);
+                    ctrl.state.pan.0 = ctrl.state.pan.0.saturating_add(dx);
+                    ctrl.state.pan.1 = ctrl.state.pan.1.saturating_add(dy);
+                    ctrl.clamp_current_pan();
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+                let next_hover = ctrl.hit_test_ctrl(x, y);
                 if next_hover != ctrl.hovered {
                     ctrl.hovered = next_hover;
                     InvalidateRect(hwnd, null(), 0);
@@ -1516,48 +1887,76 @@ mod win32_ui {
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = signed_xy(lparam);
-                let hit = ctrl
-                    .layout
-                    .hit_test(x, y, ctrl.state.is_container_enabled());
+                let hit = ctrl.hit_test_ctrl(x, y);
                 if let Some(id) = hit {
+                    ctrl.focused = Some(id);
                     ctrl.pressed = Some(id);
                     SetCapture(hwnd);
                     InvalidateRect(hwnd, null(), 0);
                 } else {
                     ctrl.close_popup();
+                    if ctrl.layout.preview_canvas.contains(x, y)
+                        && ctrl.state.zoom != PreviewZoom::Fit
+                    {
+                        ctrl.dragging_pan = true;
+                        ctrl.drag_last = (x, y);
+                        SetCapture(hwnd);
+                    }
+                }
+                0
+            }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = signed_xy(lparam);
+                if ctrl.layout.preview_canvas.contains(x, y) {
+                    ctrl.close_popup();
+                    ctrl.state.zoom = if ctrl.state.zoom == PreviewZoom::Fit {
+                        PreviewZoom::Zoom1x
+                    } else {
+                        PreviewZoom::Fit
+                    };
+                    ctrl.state.pan = (0, 0);
+                    InvalidateRect(hwnd, null(), 0);
                 }
                 0
             }
             WM_LBUTTONUP => {
+                let was_dragging = ctrl.dragging_pan;
+                ctrl.dragging_pan = false;
                 let was_pressed = ctrl.pressed.take();
                 ReleaseCapture();
                 let (x, y) = signed_xy(lparam);
-                let hit = ctrl
-                    .layout
-                    .hit_test(x, y, ctrl.state.is_container_enabled());
-                if let (Some(p_id), Some(h_id)) = (was_pressed, hit) {
-                    if p_id == h_id {
-                        ctrl.handle_control_click(p_id);
+                if !was_dragging {
+                    let hit = ctrl.hit_test_ctrl(x, y);
+                    if let (Some(p_id), Some(h_id)) = (was_pressed, hit) {
+                        if p_id == h_id {
+                            ctrl.handle_control_click(p_id);
+                        }
                     }
                 }
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
             WM_CAPTURECHANGED => {
-                if ctrl.pressed.is_some() {
-                    ctrl.pressed = None;
+                let had_state = ctrl.pressed.take().is_some() || ctrl.dragging_pan;
+                ctrl.dragging_pan = false;
+                if had_state {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam >> 16) & 0xFFFF) as i16;
+                let ctrl_down = (wparam & 0x0008) != 0;
                 let mut pt = POINT { x: 0, y: 0 };
                 if GetCursorPos(&mut pt) != 0
                     && ScreenToClient(hwnd, &mut pt) != 0
                     && ctrl.layout.preview_canvas.contains(pt.x, pt.y)
                 {
-                    if delta < 0 {
+                    if ctrl_down {
+                        ctrl.state.zoom = ctrl.state.zoom.step(i32::from(delta));
+                        ctrl.clamp_current_pan();
+                        InvalidateRect(hwnd, null(), 0);
+                    } else if delta < 0 {
                         ctrl.step_mip(1);
                     } else if delta > 0 {
                         ctrl.step_mip(-1);
@@ -1599,9 +1998,31 @@ mod win32_ui {
 
                 match vk {
                     VK_ESCAPE => ctrl.finish(DialogOutcome::Canceled),
-                    VK_RETURN => ctrl.try_complete_save(),
+                    VK_TAB => {
+                        let shift = (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+                        ctrl.cycle_focus(shift);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    VK_SPACE => {
+                        if let Some(foc) = ctrl.focused {
+                            if ctrl.is_control_enabled(foc) {
+                                ctrl.handle_control_click(foc);
+                            }
+                        }
+                    }
+                    VK_RETURN => match ctrl.focused {
+                        Some(ControlId::ResetAutoBtn | ControlId::CancelBtn) => {
+                            if let Some(foc) = ctrl.focused {
+                                ctrl.handle_control_click(foc);
+                            }
+                        }
+                        _ => ctrl.try_complete_save(),
+                    },
                     VK_LEFT => ctrl.step_mip(-1),
                     VK_RIGHT => ctrl.step_mip(1),
+                    x if x == b'A' as u16 => ctrl.handle_control_click(ControlId::AlphaViewBtn),
+                    x if x == b'O' as u16 => ctrl.handle_control_click(ControlId::CompareOrigBtn),
+                    x if x == b'Z' as u16 => ctrl.handle_control_click(ControlId::ZoomToggleBtn),
                     _ => {}
                 }
                 0
@@ -1620,6 +2041,11 @@ mod win32_ui {
                 let latest = ctrl.latest_outcome.lock().ok().and_then(|mut g| g.take());
                 match latest {
                     Some(WorkerOutcome::Ready(preview)) if preview.generation == ctrl.active_gen => {
+                        ctrl.last_error = None;
+                        ctrl.latest_psnr_db = preview
+                            .mip0
+                            .as_ref()
+                            .and_then(|(rgba, _, _)| compute_mip0_psnr_db(ctrl.input.rgba, rgba));
                         ctrl.mip_cache.clear();
                         ctrl.ready_preview = Some(*preview);
                         if ctrl.pending_save {
@@ -1629,7 +2055,11 @@ mod win32_ui {
                         }
                     }
                     Some(WorkerOutcome::Failed(gen, st)) if gen == ctrl.active_gen => {
-                        ctrl.finish(DialogOutcome::Error(st));
+                        ctrl.pending_save = false;
+                        ctrl.last_error = Some(format!(
+                            "Encode failed (code {st}). Choose another format or Reset."
+                        ));
+                        ctrl.invalidate_main();
                     }
                     _ => {}
                 }
@@ -1663,7 +2093,7 @@ mod win32_ui {
         if msg == WM_NCCREATE {
             let cs = &*(lparam as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return 1;
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogController<'static>;
@@ -1847,8 +2277,8 @@ mod win32_ui {
         };
         let popup_registered = unsafe { RegisterClassExW(&popup_wc) } != 0;
 
-        let base_w = scale_dip(940, initial_dpi);
-        let base_h = scale_dip(632, initial_dpi);
+        let base_w = scale_dip(960, initial_dpi);
+        let base_h = scale_dip(672, initial_dpi);
         let style = WS_OVERLAPPED
             | WS_CAPTION
             | WS_SYSMENU
@@ -1856,6 +2286,22 @@ mod win32_ui {
             | WS_MINIMIZEBOX
             | WS_MAXIMIZEBOX
             | WS_CLIPCHILDREN;
+
+        let work = work_area_for(owner_hwnd);
+        let work_w = (work.right - work.left - 32).max(400);
+        let work_h = (work.bottom - work.top - 32).max(320);
+
+        let mut min_win_rect = RECT {
+            left: 0,
+            top: 0,
+            right: scale_dip(740, initial_dpi),
+            bottom: scale_dip(540, initial_dpi),
+        };
+        unsafe {
+            AdjustWindowRectExForDpi(&mut min_win_rect, style, 0, 0, initial_dpi);
+        }
+        let min_outer_w = (min_win_rect.right - min_win_rect.left).min(work_w);
+        let min_outer_h = (min_win_rect.bottom - min_win_rect.top).min(work_h);
 
         let mut win_rect = RECT {
             left: 0,
@@ -1866,26 +2312,32 @@ mod win32_ui {
         unsafe {
             AdjustWindowRectExForDpi(&mut win_rect, style, 0, 0, initial_dpi);
         }
-        let work = work_area_for(owner_hwnd);
-        let work_w = (work.right - work.left - 32).max(400);
-        let work_h = (work.bottom - work.top - 32).max(320);
-        let outer_w = (win_rect.right - win_rect.left).min(work_w);
-        let outer_h = (win_rect.bottom - win_rect.top).min(work_h);
+        let default_outer_w = (win_rect.right - win_rect.left).min(work_w);
+        let default_outer_h = (win_rect.bottom - win_rect.top).min(work_h);
 
-        let (center_x, center_y) = {
-            let mut ref_rect = work;
-            if !owner_hwnd.is_null() {
-                unsafe {
-                    GetWindowRect(owner_hwnd, &mut ref_rect);
+        let (center_x, center_y, outer_w, outer_h) =
+            if let Some(b) = input.initial_config.dialog_bounds {
+                let ow = b.w.clamp(min_outer_w, work_w);
+                let oh = b.h.clamp(min_outer_h, work_h);
+                let ox = b.x.clamp(work.left, (work.right - ow).max(work.left));
+                let oy = b.y.clamp(work.top, (work.bottom - oh).max(work.top));
+                (ox, oy, ow, oh)
+            } else {
+                let mut ref_rect = work;
+                if !owner_hwnd.is_null() {
+                    unsafe {
+                        GetWindowRect(owner_hwnd, &mut ref_rect);
+                    }
                 }
-            }
-            let cx = ref_rect.left + ((ref_rect.right - ref_rect.left) - outer_w) / 2;
-            let cy = ref_rect.top + ((ref_rect.bottom - ref_rect.top) - outer_h) / 2;
-            (
-                cx.clamp(work.left, (work.right - outer_w).max(work.left)),
-                cy.clamp(work.top, (work.bottom - outer_h).max(work.top)),
-            )
-        };
+                let cx = ref_rect.left + ((ref_rect.right - ref_rect.left) - default_outer_w) / 2;
+                let cy = ref_rect.top + ((ref_rect.bottom - ref_rect.top) - default_outer_h) / 2;
+                (
+                    cx.clamp(work.left, (work.right - default_outer_w).max(work.left)),
+                    cy.clamp(work.top, (work.bottom - default_outer_h).max(work.top)),
+                    default_outer_w,
+                    default_outer_h,
+                )
+            };
 
         let (job_tx, job_rx) = mpsc::channel::<EncodeJob>();
         let job_gen = Arc::new(AtomicU64::new(1));
@@ -1911,6 +2363,9 @@ mod win32_ui {
             main_hwnd: null_mut(),
             hovered: None,
             pressed: None,
+            focused: None,
+            dragging_pan: false,
+            drag_last: (0, 0),
             tracking_main_leave: false,
             tracking_popup_leave: false,
             active_gen: 1,
@@ -1920,6 +2375,9 @@ mod win32_ui {
             latest_outcome: Arc::clone(&latest_outcome),
             ready_preview: None,
             mip_cache: HashMap::new(),
+            latest_psnr_db: None,
+            last_error: None,
+            captured_bounds: None,
             pending_save: false,
             hwnd_destroyed: false,
             outcome: None,
@@ -2010,6 +2468,8 @@ mod win32_ui {
         let worker_stop = Arc::clone(&cancel_worker);
         let worker_out = Arc::clone(&latest_outcome);
 
+        let owner_guard = unsafe { ModalOwnerGuard::acquire(owner_hwnd) };
+
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 while let Ok(mut job) = job_rx.recv() {
@@ -2085,7 +2545,14 @@ mod win32_ui {
             controller.job_tx.take();
         });
 
-        // Scope has joined the worker thread safely; now tear down Win32 windows cleanly.
+        // Scope has joined the worker thread safely; restore owner enablement before destroying owned HWNDs.
+        drop(owner_guard);
+        if !owner_hwnd.is_null() {
+            unsafe {
+                SetForegroundWindow(owner_hwnd);
+            }
+        }
+
         if !controller.popup.hwnd.is_null() {
             unsafe {
                 DestroyWindow(controller.popup.hwnd);
@@ -2100,6 +2567,22 @@ mod win32_ui {
                 UnregisterClassW(popup_cls_w.as_ptr(), hinst);
             }
             UnregisterClassW(main_cls_w.as_ptr(), hinst);
+        }
+
+        if let Some(bounds) = controller.captured_bounds {
+            let needs_bounds_update = !matches!(
+                &controller.outcome,
+                Some(DialogOutcome::Save {
+                    updated_config: Some(_),
+                    ..
+                })
+            );
+            if needs_bounds_update {
+                let _ = EncoderConfig::update_bounds_only_in_host_config_dir(
+                    input.host_config_dir,
+                    bounds,
+                );
+            }
         }
 
         controller.outcome.take().unwrap_or(DialogOutcome::Canceled)

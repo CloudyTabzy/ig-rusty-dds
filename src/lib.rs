@@ -2,6 +2,7 @@
 
 pub mod abi;
 pub mod config;
+pub mod dds_decode;
 pub mod dds_encode;
 pub mod dialog;
 pub mod theme;
@@ -15,8 +16,8 @@ use std::sync::{OnceLock, RwLock};
 
 use abi::{
     log_level, status, IGCodecApi, IGCodecCapability, IGEncodeOptions, IGHostApi, IGHostCoreApi,
-    IGPixelBuffer, IGPluginApi, IGPluginInfo, IGStatus, IGStringRef, IG_PLUGIN_ABI_MAJOR,
-    IG_PLUGIN_ABI_VERSION,
+    IGImageInfo, IGPixelBuffer, IGPluginApi, IGPluginInfo, IGStatus, IGStringRef,
+    IG_PLUGIN_ABI_MAJOR, IG_PLUGIN_ABI_VERSION,
 };
 use config::EncoderConfig;
 
@@ -39,12 +40,12 @@ macro_rules! utf16_lit {
 
 static PLUGIN_ID: &[u16] = utf16_lit!("Plugin_RustyDds");
 static PLUGIN_NAME: &[u16] = utf16_lit!("Rusty DDS");
-static PLUGIN_VERSION: &[u16] = utf16_lit!("0.1.0");
+static PLUGIN_VERSION: &[u16] = utf16_lit!("1.0.0");
 static CODEC_ID: &[u16] = utf16_lit!("plugin.rusty_dds");
 static CODEC_NAME: &[u16] = utf16_lit!("Rusty DDS");
 static EXT_DDS: &[u16] = utf16_lit!(".dds");
 
-static ENCODE_EXTENSIONS: [IGStringRef; 1] = [IGStringRef::from_static_utf16(EXT_DDS)];
+static DDS_EXTENSIONS: [IGStringRef; 1] = [IGStringRef::from_static_utf16(EXT_DDS)];
 
 // Copy the 40-byte function table by value so host calls stay safe and race-free.
 static HOST_CORE: RwLock<Option<IGHostCoreApi>> = RwLock::new(None);
@@ -130,19 +131,19 @@ fn init_capability() -> &'static IGCodecCapability {
         struct_size: size_of::<IGCodecCapability>() as i32,
         codec_id: IGStringRef::from_static_utf16(CODEC_ID),
         codec_name: IGStringRef::from_static_utf16(CODEC_NAME),
-        metadata_priority: 0,
-        decode_priority: 0,
-        supports_metadata: 0,
+        metadata_priority: 200,
+        decode_priority: 200,
+        supports_metadata: 1,
         supports_color_profiles: 0,
-        supports_static_raster_decoding: 0,
+        supports_static_raster_decoding: 1,
         supports_animation_decoding: 0,
-        decode_extension_count: 0,
-        decode_extensions: std::ptr::null(),
+        decode_extension_count: DDS_EXTENSIONS.len() as i32,
+        decode_extensions: DDS_EXTENSIONS.as_ptr(),
         supports_static_raster_encoding: 1,
         supports_multi_frame_encoding: 0,
         encode_priority: 200,
-        encode_extension_count: ENCODE_EXTENSIONS.len() as i32,
-        encode_extensions: ENCODE_EXTENSIONS.as_ptr(),
+        encode_extension_count: DDS_EXTENSIONS.len() as i32,
+        encode_extensions: DDS_EXTENSIONS.as_ptr(),
     })
 }
 
@@ -151,10 +152,10 @@ fn init_codec_api() -> &'static IGCodecApi {
         struct_size: size_of::<IGCodecApi>() as i32,
         get_capability: Some(codec_get_capability),
         can_handle_extension: Some(codec_can_handle_extension),
-        can_handle_signature: None,
-        load_metadata: None,
-        decode_static_raster: None,
-        free_pixel_buffer: None,
+        can_handle_signature: Some(codec_can_handle_signature),
+        load_metadata: Some(codec_load_metadata),
+        decode_static_raster: Some(codec_decode_static_raster),
+        free_pixel_buffer: Some(codec_free_pixel_buffer),
         get_animation_info: None,
         free_animation_info: None,
         decode_animation_frame: None,
@@ -268,6 +269,65 @@ unsafe extern "C" fn codec_can_handle_extension(extension: IGStringRef) -> i32 {
         i32::from(ext.eq_ignore_ascii_case(".dds"))
     }));
     res.unwrap_or(0)
+}
+
+unsafe extern "C" fn codec_can_handle_signature(signature: *const u8, length: i32) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if signature.is_null() || length < 4 {
+            return 0;
+        }
+        let slice = std::slice::from_raw_parts(signature, length as usize);
+        i32::from(dds_decode::can_handle_dds_signature(slice))
+    }));
+    res.unwrap_or(0)
+}
+
+unsafe extern "C" fn codec_load_metadata(
+    file_path: IGStringRef,
+    out_image_info: *mut IGImageInfo,
+    cancellation: *mut c_void,
+) -> IGStatus {
+    guard(status::INTERNAL, || {
+        let Some(path_str) = file_path.to_string_lossy() else {
+            return status::INVALID_ARG;
+        };
+        if path_str.is_empty() {
+            return status::INVALID_ARG;
+        }
+        let core = current_host_core();
+        let cancel_check = || is_canceled(core.as_ref(), cancellation);
+        dds_decode::load_metadata_from_path(Path::new(&path_str), out_image_info, &cancel_check)
+    })
+}
+
+unsafe extern "C" fn codec_decode_static_raster(
+    file_path: IGStringRef,
+    frame_index: i32,
+    out_buffer: *mut IGPixelBuffer,
+    cancellation: *mut c_void,
+) -> IGStatus {
+    guard(status::INTERNAL, || {
+        let Some(path_str) = file_path.to_string_lossy() else {
+            return status::INVALID_ARG;
+        };
+        if path_str.is_empty() {
+            return status::INVALID_ARG;
+        }
+        let core = current_host_core();
+        let cancel_check = || is_canceled(core.as_ref(), cancellation);
+        dds_decode::decode_static_raster_from_path(
+            Path::new(&path_str),
+            frame_index,
+            out_buffer,
+            &cancel_check,
+        )
+    })
+}
+
+unsafe extern "C" fn codec_free_pixel_buffer(buffer: *mut IGPixelBuffer) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        dds_decode::free_pixel_buffer_impl(buffer);
+    }));
 }
 
 unsafe extern "C" fn codec_encode_static_raster(
