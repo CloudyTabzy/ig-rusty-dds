@@ -1,6 +1,6 @@
-//! Optional user override config (`dds_encoder.ini`) loader.
+//! Optional user override config (`dds_encoder.ini`) loader and writer.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FormatSetting {
@@ -14,12 +14,36 @@ pub enum FormatSetting {
     Bgra8,
 }
 
+impl FormatSetting {
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            FormatSetting::Auto => "auto",
+            FormatSetting::Dxt1 => "dxt1",
+            FormatSetting::Dxt3 => "dxt3",
+            FormatSetting::Dxt5 => "dxt5",
+            FormatSetting::Bc7 => "bc7",
+            FormatSetting::Rgba8 => "rgba8",
+            FormatSetting::Bgra8 => "bgra8",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ContainerSetting {
     #[default]
     Auto,
     D3d9,
     Dx10,
+}
+
+impl ContainerSetting {
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            ContainerSetting::Auto => "auto",
+            ContainerSetting::D3d9 => "d3d9",
+            ContainerSetting::Dx10 => "dx10",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,6 +54,16 @@ pub enum MipmapSetting {
     None,
 }
 
+impl MipmapSetting {
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            MipmapSetting::Auto => "auto",
+            MipmapSetting::Full => "full",
+            MipmapSetting::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QualitySetting {
     #[default]
@@ -38,12 +72,35 @@ pub enum QualitySetting {
     Fast,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+impl QualitySetting {
+    pub const fn as_ini_str(self) -> &'static str {
+        match self {
+            QualitySetting::Auto => "auto",
+            QualitySetting::Quality => "quality",
+            QualitySetting::Fast => "fast",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderConfig {
     pub format: FormatSetting,
     pub container: ContainerSetting,
     pub mipmaps: MipmapSetting,
     pub quality: QualitySetting,
+    pub show_dialog: bool,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        Self {
+            format: FormatSetting::Auto,
+            container: ContainerSetting::Auto,
+            mipmaps: MipmapSetting::Auto,
+            quality: QualitySetting::Auto,
+            show_dialog: true,
+        }
+    }
 }
 
 impl EncoderConfig {
@@ -107,11 +164,41 @@ impl EncoderConfig {
                         _ => cfg.quality,
                     };
                 }
+                "show_dialog" | "dialog" => {
+                    cfg.show_dialog = match val.as_str() {
+                        "true" | "yes" | "1" => true,
+                        "false" | "no" | "0" => false,
+                        _ => cfg.show_dialog,
+                    };
+                }
                 _ => {}
             }
         }
 
         cfg
+    }
+
+    pub fn to_ini_string(self) -> String {
+        format!(
+            "# Rusty DDS ImageGlass 10 plugin configuration\n\
+             format = {}\n\
+             container = {}\n\
+             mipmaps = {}\n\
+             quality = {}\n\
+             show_dialog = {}\n",
+            self.format.as_ini_str(),
+            self.container.as_ini_str(),
+            self.mipmaps.as_ini_str(),
+            self.quality.as_ini_str(),
+            self.show_dialog
+        )
+    }
+
+    pub fn plugin_ini_path(host_config_dir: &Path) -> PathBuf {
+        host_config_dir
+            .join("_plugins")
+            .join("Plugin_RustyDds")
+            .join("dds_encoder.ini")
     }
 
     pub fn load_from_host_config_dir(host_config_dir: Option<&Path>) -> Self {
@@ -120,9 +207,7 @@ impl EncoderConfig {
         };
 
         let candidates = [
-            base.join("_plugins")
-                .join("Plugin_RustyDds")
-                .join("dds_encoder.ini"),
+            Self::plugin_ini_path(base),
             base.join("_plugins")
                 .join("ig_rusty_dds")
                 .join("dds_encoder.ini"),
@@ -136,5 +221,20 @@ impl EncoderConfig {
         }
 
         Self::default()
+    }
+
+    pub fn save_to_host_config_dir(&self, host_config_dir: Option<&Path>) -> std::io::Result<()> {
+        let Some(base) = host_config_dir else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "host config directory unavailable",
+            ));
+        };
+
+        let path = Self::plugin_ini_path(base);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.to_ini_string())
     }
 }

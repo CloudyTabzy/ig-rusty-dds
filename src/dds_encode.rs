@@ -5,7 +5,10 @@ use std::io::{Read, Write};
 use std::mem::offset_of;
 use std::path::Path;
 
-use rusty_dds::{D3DFormat, Dds, DecodeContent, DxgiFormat, EncodeLayout, EncodeQuality, NewD3dParams};
+use rusty_dds::{
+    D3DFormat, Dds, DecodeContent, DxgiFormat, EncodeLayout, EncodeQuality, NewD3dParams,
+    SubresourceId,
+};
 
 use crate::abi::{pixel_format, status, IGEncodeOptions, IGPixelBuffer, IGStatus};
 use crate::config::{
@@ -328,6 +331,72 @@ pub struct EncodeInput<'a> {
     pub config: EncoderConfig,
 }
 
+pub fn encode_rgba_with_plan(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    plan: EncodePlan,
+    is_canceled: &dyn Fn() -> bool,
+) -> Result<(Dds, Vec<u8>), IGStatus> {
+    if is_canceled() {
+        return Err(status::CANCELED);
+    }
+
+    let layout = EncodeLayout::flat_2d(plan.format.to_decode_content(), width, height)
+        .with_mips(plan.mipmap_levels)
+        .with_quality(plan.quality);
+
+    let encoded_dxgi = Dds::encode_from_rgba8(rgba, layout).map_err(|_| status::ENCODE_FAILED)?;
+    if is_canceled() {
+        return Err(status::CANCELED);
+    }
+
+    let output_dds = match plan.container {
+        ContainerKind::Dx10 => encoded_dxgi,
+        ContainerKind::D3d9 => {
+            let Some(d3d_fmt) = plan.format.to_d3d_format() else {
+                return Err(status::ENCODE_FAILED);
+            };
+            let mut d3d_dds = Dds::new_d3d(NewD3dParams {
+                height,
+                width,
+                depth: None,
+                format: d3d_fmt,
+                mipmap_levels: (plan.mipmap_levels > 1).then_some(plan.mipmap_levels),
+                caps2: None,
+            })
+            .map_err(|_| status::ENCODE_FAILED)?;
+
+            if d3d_dds.data.len() != encoded_dxgi.data.len() {
+                return Err(status::ENCODE_FAILED);
+            }
+            d3d_dds.data = encoded_dxgi.data;
+            d3d_dds
+        }
+    };
+
+    let mut out_bytes = Vec::with_capacity(148 + output_dds.data.len());
+    output_dds
+        .write(&mut out_bytes)
+        .map_err(|_| status::ENCODE_FAILED)?;
+
+    Ok((output_dds, out_bytes))
+}
+
+pub fn decode_mip_rgba8(dds: &Dds, mip_level: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if mip_level >= dds.get_num_mipmap_levels() {
+        return None;
+    }
+    let decoded = dds
+        .decode_rgba8(SubresourceId {
+            mip: mip_level,
+            layer: 0,
+            face: 0,
+        })
+        .ok()?;
+    Some((decoded.pixels, decoded.width, decoded.height))
+}
+
 pub fn encode_bgra8_to_dds_bytes(
     input: &EncodeInput<'_>,
     is_canceled: &dyn Fn() -> bool,
@@ -352,44 +421,8 @@ pub fn encode_bgra8_to_dds_bytes(
         input.config,
     );
 
-    let layout = EncodeLayout::flat_2d(plan.format.to_decode_content(), input.width, input.height)
-        .with_mips(plan.mipmap_levels)
-        .with_quality(plan.quality);
-
-    let encoded_dxgi = Dds::encode_from_rgba8(&rgba, layout).map_err(|_| status::ENCODE_FAILED)?;
-    if is_canceled() {
-        return Err(status::CANCELED);
-    }
-
-    let output_dds = match plan.container {
-        ContainerKind::Dx10 => encoded_dxgi,
-        ContainerKind::D3d9 => {
-            let Some(d3d_fmt) = plan.format.to_d3d_format() else {
-                return Err(status::ENCODE_FAILED);
-            };
-            let mut d3d_dds = Dds::new_d3d(NewD3dParams {
-                height: input.height,
-                width: input.width,
-                depth: None,
-                format: d3d_fmt,
-                mipmap_levels: (plan.mipmap_levels > 1).then_some(plan.mipmap_levels),
-                caps2: None,
-            })
-            .map_err(|_| status::ENCODE_FAILED)?;
-
-            if d3d_dds.data.len() != encoded_dxgi.data.len() {
-                return Err(status::ENCODE_FAILED);
-            }
-            d3d_dds.data = encoded_dxgi.data;
-            d3d_dds
-        }
-    };
-
-    let mut out_bytes = Vec::with_capacity(148 + output_dds.data.len());
-    output_dds
-        .write(&mut out_bytes)
-        .map_err(|_| status::ENCODE_FAILED)?;
-
+    let (_dds, out_bytes) =
+        encode_rgba_with_plan(&rgba, input.width, input.height, plan, is_canceled)?;
     Ok(out_bytes)
 }
 
@@ -441,6 +474,7 @@ pub unsafe fn encode_to_path(
     source: *const IGPixelBuffer,
     options: *const IGEncodeOptions,
     config: EncoderConfig,
+    host_config_dir: Option<&Path>,
     is_canceled: &dyn Fn() -> bool,
 ) -> IGStatus {
     if source.is_null() {
@@ -454,6 +488,10 @@ pub unsafe fn encode_to_path(
 
     if buf.pixel_format != pixel_format::BGRA8_UNORM {
         return status::UNSUPPORTED;
+    }
+
+    if is_canceled() {
+        return status::CANCELED;
     }
 
     let width = buf.width as u32;
@@ -487,20 +525,52 @@ pub unsafe fn encode_to_path(
         })
         .and_then(inspect_source_dds);
 
-    let input = EncodeInput {
-        bgra,
-        width,
-        height,
-        stride,
-        preserve_alpha: opts.preserve_alpha,
-        host_quality: opts.quality,
-        source_meta,
-        config,
-    };
-
-    let dds_bytes = match encode_bgra8_to_dds_bytes(&input, is_canceled) {
-        Ok(bytes) => bytes,
-        Err(err_status) => return err_status,
+    let dds_bytes = if config.show_dialog {
+        let (rgba, has_real_alpha) = match bgra_to_rgba_packed_and_has_alpha(bgra, width, height, stride) {
+            Ok(v) => v,
+            Err(err_status) => return err_status,
+        };
+        let dialog_input = crate::dialog::DialogInput {
+            rgba: &rgba,
+            width,
+            height,
+            preserve_alpha: opts.preserve_alpha,
+            has_real_alpha,
+            host_quality: opts.quality,
+            source_meta,
+            dest_path,
+            host_config_dir,
+            initial_config: config,
+            is_canceled,
+        };
+        match crate::dialog::show_export_dialog(&dialog_input) {
+            crate::dialog::DialogOutcome::Save {
+                dds_bytes,
+                updated_config,
+            } => {
+                if let Some(new_cfg) = updated_config {
+                    let _ = new_cfg.save_to_host_config_dir(host_config_dir);
+                }
+                dds_bytes
+            }
+            crate::dialog::DialogOutcome::Canceled => return status::CANCELED,
+            crate::dialog::DialogOutcome::Error(err) => return err,
+        }
+    } else {
+        let input = EncodeInput {
+            bgra,
+            width,
+            height,
+            stride,
+            preserve_alpha: opts.preserve_alpha,
+            host_quality: opts.quality,
+            source_meta,
+            config,
+        };
+        match encode_bgra8_to_dds_bytes(&input, is_canceled) {
+            Ok(bytes) => bytes,
+            Err(err_status) => return err_status,
+        }
     };
 
     if is_canceled() {

@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ig_rusty_dds::abi::*;
 use ig_rusty_dds::config::*;
 use ig_rusty_dds::dds_encode::*;
+use ig_rusty_dds::dialog::*;
+use ig_rusty_dds::theme::*;
+use ig_rusty_dds::ui_layout::*;
 use ig_rusty_dds::ig_plugin_get_api;
 use rusty_dds::{D3DFormat, Dds, DxgiFormat, SubresourceId};
 
@@ -39,8 +42,25 @@ unsafe extern "C" fn stub_is_canceled(token: *mut c_void) -> i32 {
     let flag = &*(token as *const AtomicBool);
     i32::from(flag.load(Ordering::Relaxed))
 }
-unsafe extern "C" fn stub_get_config_dir(_buf: *mut u16, _len: i32) -> i32 {
-    0
+static TEST_CFG_DIR_UTF16: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+
+fn ensure_headless_test_config_dir() -> &'static [u16] {
+    TEST_CFG_DIR_UTF16.get_or_init(|| {
+        let root = std::env::temp_dir().join("ig_rusty_dds_headless_host_cfg");
+        let plugin_dir = root.join("_plugins").join("Plugin_RustyDds");
+        let _ = std::fs::create_dir_all(&plugin_dir);
+        let _ = std::fs::write(plugin_dir.join("dds_encoder.ini"), "show_dialog = false\n");
+        root.to_string_lossy().encode_utf16().collect()
+    })
+}
+
+unsafe extern "C" fn stub_get_config_dir(buf: *mut u16, len: i32) -> i32 {
+    let utf16 = ensure_headless_test_config_dir();
+    let needed = utf16.len() as i32;
+    if !buf.is_null() && len >= needed {
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), buf, utf16.len());
+    }
+    needed
 }
 
 static TEST_HOST_CORE: IGHostCoreApi = IGHostCoreApi {
@@ -551,4 +571,233 @@ fn c_abi_encode_static_raster_writes_file_and_validates_inputs() {
         std::fs::remove_file(&out_path).unwrap();
         let _ = std::fs::remove_file(&synth_src);
     }
+}
+
+#[test]
+fn config_parses_show_dialog_and_roundtrips_save_to_host_dir() {
+    let default_cfg = EncoderConfig::default();
+    assert!(default_cfg.show_dialog);
+
+    let parsed = EncoderConfig::parse(
+        "format = bc7\ncontainer = dx10\nmipmaps = none\nquality = fast\nshow_dialog = false\n",
+    );
+    assert!(!parsed.show_dialog);
+
+    let temp_root = std::env::temp_dir().join("ig_rusty_dds_save_cfg_test");
+    let _ = std::fs::remove_dir_all(&temp_root);
+    parsed
+        .save_to_host_config_dir(Some(&temp_root))
+        .expect("save_to_host_config_dir must write ini");
+
+    let reloaded = EncoderConfig::load_from_host_config_dir(Some(&temp_root));
+    assert_eq!(reloaded, parsed);
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn theme_matches_imageglass_kobe_dark_and_light_palettes() {
+    let dark = build_palette(true, Some(0xFFD4_7800), 10);
+    assert!(dark.is_dark);
+    assert_eq!(dark.window_bg, RgbColor::new(0x15, 0x1B, 0x1F));
+    assert_eq!(dark.card_bg, RgbColor::new(0x1E, 0x24, 0x29));
+    assert_eq!(dark.text_primary, RgbColor::new(0xDE, 0xDE, 0xDE));
+    assert_eq!(dark.checkerboard_size, 10);
+    // Light accent has dark text for WCAG legibility
+    let bright_accent = RgbColor::new(0x60, 0xCD, 0xFF);
+    assert_eq!(contrast_text_for(bright_accent), RgbColor::new(0, 0, 0));
+
+    let light = build_palette(false, Some(0xFFD4_7800), 12);
+    assert!(!light.is_dark);
+    assert_eq!(light.window_bg, RgbColor::new(0xFF, 0xFF, 0xFF));
+    assert_eq!(light.card_bg, RgbColor::new(0xF5, 0xF6, 0xF7));
+    assert_eq!(light.accent, RgbColor::new(0x00, 0x78, 0xD4));
+    assert_eq!(contrast_text_for(light.accent), RgbColor::new(255, 255, 255));
+    assert_eq!(light.checkerboard_size, 12);
+
+    assert_eq!(
+        parse_checkerboard_size_from_igconfig(r#"{ "CheckerboardSize": 14, "DarkTheme": "Kobe" }"#),
+        Some(14)
+    );
+}
+
+#[test]
+fn encode_with_plan_and_decode_mip_rgba8_exposes_all_mip_levels() {
+    let w = 16u32;
+    let h = 8u32;
+    let rgba = vec![200u8; (w * h * 4) as usize];
+    let plan = resolve_encode_plan(
+        w,
+        h,
+        false,
+        100,
+        false,
+        None,
+        EncoderConfig::default(),
+    );
+    assert_eq!(plan.mipmap_levels, 5); // 16x8 -> 8x4 -> 4x2 -> 2x1 -> 1x1
+
+    let (dds, bytes) =
+        encode_rgba_with_plan(&rgba, w, h, plan, &|| false).expect("encode_rgba_with_plan");
+    assert!(!bytes.is_empty());
+
+    let (m0, m0_w, m0_h) = decode_mip_rgba8(&dds, 0).expect("mip 0");
+    assert_eq!((m0_w, m0_h), (16, 8));
+    assert_eq!(m0.len(), 16 * 8 * 4);
+
+    let (m1, m1_w, m1_h) = decode_mip_rgba8(&dds, 1).expect("mip 1");
+    assert_eq!((m1_w, m1_h), (8, 4));
+    assert_eq!(m1.len(), 8 * 4 * 4);
+
+    let (_m4, m4_w, m4_h) = decode_mip_rgba8(&dds, 4).expect("mip 4");
+    assert_eq!((m4_w, m4_h), (1, 1));
+    assert!(decode_mip_rgba8(&dds, 5).is_none());
+}
+
+#[test]
+fn ui_layout_computes_non_overlapping_controls_and_hits_accurately() {
+    let layout = DialogLayout::compute(920, 620, 96);
+    assert!(layout.left_pane.w > 250);
+    assert!(layout.right_pane.w > 400);
+    assert!(layout.footer.h >= 52);
+    assert!(layout.preview_canvas.w > 300 && layout.preview_canvas.h > 300);
+
+    // Clicking inside SaveBtn hits SaveBtn, FormatBox hits FormatDropdown
+    let save_cx = layout.save_btn.x + layout.save_btn.w / 2;
+    let save_cy = layout.save_btn.y + layout.save_btn.h / 2;
+    assert_eq!(layout.hit_test(save_cx, save_cy, true), Some(ControlId::SaveBtn));
+
+    let fmt_cx = layout.format_box.x + layout.format_box.w / 2;
+    let fmt_cy = layout.format_box.y + layout.format_box.h / 2;
+    assert_eq!(
+        layout.hit_test(fmt_cx, fmt_cy, true),
+        Some(ControlId::FormatDropdown)
+    );
+
+    // When container is disabled (e.g. BC7 selected), container dropdown does not hit
+    let cont_cx = layout.container_box.x + layout.container_box.w / 2;
+    let cont_cy = layout.container_box.y + layout.container_box.h / 2;
+    assert_eq!(
+        layout.hit_test(cont_cx, cont_cy, true),
+        Some(ControlId::ContainerDropdown)
+    );
+    assert_eq!(layout.hit_test(cont_cx, cont_cy, false), None);
+
+    // HiDPI scaling increases button dimensions proportionally
+    let hi = DialogLayout::compute(1380, 930, 144);
+    assert!(hi.save_btn.h > layout.save_btn.h);
+}
+
+#[test]
+fn blend_preview_canvas_renders_alpha_over_checkerboard() {
+    let pal = build_palette(true, None, 4);
+    let canvas_w = 40usize;
+    let canvas_h = 40usize;
+    let mut fb = vec![0u32; canvas_w * canvas_h];
+    // Transparent red pixel (R=255, G=0, B=0, A=0) -> reveals checkerboard colors
+    let mip = [255u8, 0, 0, 0].repeat(4 * 4);
+    let rect = Rect::new(4, 4, 32, 32);
+
+    blend_preview_canvas(
+        &mut fb,
+        canvas_w,
+        canvas_h,
+        rect,
+        Some((&mip, 4, 4)),
+        &pal,
+        true,
+        PreviewZoom::Fit,
+    );
+
+    let p0 = fb[6 * canvas_w + 6];
+    let p1 = fb[6 * canvas_w + 10];
+    assert_ne!(p0, p1, "checkerboard cells must alternate under transparent alpha");
+    assert_eq!(p0, pal.checker1.to_bgra_u32());
+    assert_eq!(p1, pal.checker2.to_bgra_u32());
+}
+
+#[test]
+fn ui_layout_hit_tests_remaining_controls_actual_zoom_and_summary() {
+    let layout = DialogLayout::compute(920, 620, 96);
+    let controls = [
+        (ControlId::MipmapsDropdown, layout.mipmaps_box),
+        (ControlId::QualityDropdown, layout.quality_box),
+        (ControlId::PrevMipBtn, layout.prev_mip_btn),
+        (ControlId::NextMipBtn, layout.next_mip_btn),
+        (ControlId::CheckerboardBtn, layout.checkerboard_btn),
+        (ControlId::ZoomToggleBtn, layout.zoom_btn),
+        (ControlId::RememberSkipCheck, layout.remember_check),
+        (ControlId::ResetAutoBtn, layout.reset_btn),
+        (ControlId::CancelBtn, layout.cancel_btn),
+    ];
+    for (expected_id, rect) in controls {
+        let cx = rect.x + rect.w / 2;
+        let cy = rect.y + rect.h / 2;
+        assert_eq!(layout.hit_test(cx, cy, true), Some(expected_id));
+    }
+
+    let plan = resolve_encode_plan(
+        256,
+        128,
+        true,
+        100,
+        true,
+        None,
+        EncoderConfig::default(),
+    );
+    let summary = format_summary_lines(256, 128, true, plan, Some(21_844), Some(12));
+    assert_eq!(summary.len(), 4);
+    assert!(summary[0].contains("DXT5"));
+    assert!(summary[1].contains("9 levels"));
+    assert!(summary[3].contains("21.3 KB"));
+
+    // PreviewZoom::Actual centers an oversized source crop cleanly without panicking
+    let pal = build_palette(false, None, 10);
+    let mut fb = vec![0u32; 40 * 40];
+    let big_rgba = [12u8, 34, 56, 255].repeat(64 * 64);
+    blend_preview_canvas(
+        &mut fb,
+        40,
+        40,
+        Rect::new(5, 5, 20, 20),
+        Some((&big_rgba, 64, 64)),
+        &pal,
+        false,
+        PreviewZoom::Actual,
+    );
+    assert_eq!(fb[10 * 40 + 10], RgbColor::new(12, 34, 56).to_bgra_u32());
+}
+
+#[cfg(windows)]
+#[test]
+fn dialog_window_opens_renders_and_cancels_cleanly() {
+    let cancel = AtomicBool::new(false);
+    let rgba = [90u8, 140, 220, 255].repeat(16 * 16);
+    let out_path = std::env::temp_dir().join("ig_rusty_dds_dialog_cancel_probe.dds");
+
+    let outcome = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            cancel.store(true, Ordering::SeqCst);
+        });
+
+        let input = DialogInput {
+            rgba: &rgba,
+            width: 16,
+            height: 16,
+            preserve_alpha: true,
+            has_real_alpha: false,
+            host_quality: 100,
+            source_meta: None,
+            dest_path: &out_path,
+            host_config_dir: None,
+            initial_config: EncoderConfig::default(),
+            is_canceled: &|| cancel.load(Ordering::Relaxed),
+        };
+        show_export_dialog(&input)
+    });
+
+    assert!(
+        matches!(outcome, DialogOutcome::Canceled),
+        "expected Canceled after host cancel signal, got {outcome:?}"
+    );
 }

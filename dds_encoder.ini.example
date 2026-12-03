@@ -13,3 +13,8 @@ mipmaps = auto
 
 # quality = auto | quality | fast
 quality = auto
+
+# show_dialog = true | false
+# When true, saving as .dds opens the interactive settings & live mipmap preview window.
+# Set to false (or tick "Remember settings & skip dialog next time") for one-click saves.
+show_dialog = true

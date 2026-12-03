@@ -3,6 +3,9 @@
 pub mod abi;
 pub mod config;
 pub mod dds_encode;
+pub mod dialog;
+pub mod theme;
+pub mod ui_layout;
 
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
@@ -282,7 +285,8 @@ unsafe extern "C" fn codec_encode_static_raster(
         }
 
         let core = current_host_core();
-        let cfg = EncoderConfig::load_from_host_config_dir(host_config_dir().as_deref());
+        let cfg_dir = host_config_dir();
+        let cfg = EncoderConfig::load_from_host_config_dir(cfg_dir.as_deref());
         let cancel_check = || is_canceled(core.as_ref(), cancellation);
 
         let st = dds_encode::encode_to_path(
@@ -290,6 +294,7 @@ unsafe extern "C" fn codec_encode_static_raster(
             source,
             options,
             cfg,
+            cfg_dir.as_deref(),
             &cancel_check,
         );
 
