@@ -2,11 +2,24 @@
   <img src="assets/logo_256.png" width="128" height="128" alt="Rusty DDS Logo" />
 </p>
 
-# Rusty DDS (`v1.1.2`) — ImageGlass 10 Native Codec Plugin
+<h1 align="center">Rusty DDS (v1.1.2)</h1>
 
-> Original logo artwork in [`assets/logo.svg`](assets/logo.svg), [`assets/logo.png`](assets/logo.png), [`assets/logo_256.png`](assets/logo_256.png), and [`assets/icon.ico`](assets/icon.ico) (MIT License; distinct from the trademarked ImageGlass name and logo).
+<p align="center">
+  Native DDS codec plugin for <strong>ImageGlass 10</strong> with an interactive, theme-matched Fluent export &amp; live mipmap preview dialog, written in pure Rust.
+</p>
 
-A pure-Rust native codec plugin (`ig_rusty_dds.dll`) that adds high-speed **.dds** decoding and **Save As** (`Ctrl+Shift+S`) encoding to **ImageGlass 10** using [`rusty_dds`](https://github.com/Remade-With-Rust/rusty_dds), featuring an ImageGlass-themed interactive export & live mipmap preview dialog.
+<p align="center">
+  <img src="https://img.shields.io/badge/Version-v1.1.2-19ACF2" alt="Version v1.1.2" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/ImageGlass-10%20(ABI%201.3)-0D83D6" alt="ImageGlass 10" />
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-0558C3" alt="Windows x64" />
+</p>
+
+---
+
+> Original logo artwork in [`assets/logo.svg`](assets/logo.svg), [`assets/logo.png`](assets/logo.png), [`assets/logo_256.png`](assets/logo_256.png), and [`assets/icon.ico`](assets/icon.ico) is licensed under the MIT License and is visually original (not the trademarked ImageGlass logo).
+
+**Rusty DDS** (`ig_rusty_dds.dll`) adds high-speed **.dds** decoding and **Save As** (`Ctrl+Shift+S`) encoding to **ImageGlass 10** via [`rusty_dds`](https://github.com/Remade-With-Rust/rusty_dds), linking statically against the Windows CRT with zero external DLL dependencies.
 
 ## Native DDS Viewing & Decoding
 
@@ -70,13 +83,33 @@ show_dialog = true  # true | false (hold Shift while saving to override once)
 - **Hardened Win32 UI & Theme Parsing:** Eliminated `WndProc` aliasing/re-entrancy hazards via `RefCell` + `catch_unwind` + RAII cleanup guards, added Per-Monitor DPI v2 & multi-monitor saved-bounds clamping, and replaced substring theme matching with token-aware JSON parsing and proper CSS hex alpha compositing.
 - **Hardened FFI, Decoder, Encoder & Config:** Added ABI pointer/alignment/size validation, safe `IGPixelBuffer` context registry (preventing double-free or forged frees), OOM/dimension bounds checks, atomic temp-file writes (`dds_encoder.ini` and `.dds` output), and UTF-8/UTF-16 BOM INI decoding.
 
+## Repository Structure
+
+| Path | Purpose |
+| :--- | :--- |
+| [`src/lib.rs`](src/lib.rs) | C ABI entry point (`ig_plugin_get_api`), codec dispatch, cancellation, and host config resolution |
+| [`src/abi.rs`](src/abi.rs) | ImageGlass 10 `ABI 1.3` C-ABI struct definitions and validated UTF-16 `IGStringRef` helpers |
+| [`src/dds_decode.rs`](src/dds_decode.rs) | DDS metadata probing, LDR/HDR decoding, cubemap/array slicing, and safe context registry |
+| [`src/dds_encode.rs`](src/dds_encode.rs) | Smart auto encode planning, `rusty_dds` compression, mipmap generation, PSNR, and atomic writes |
+| [`src/config.rs`](src/config.rs) | INI parser (UTF-8 / UTF-16 BOM), atomic config persistence, and window bounds state |
+| [`src/theme.rs`](src/theme.rs) | ImageGlass `igtheme.json`, `CheckerboardSize`, and Windows DWM accent integration |
+| [`src/ui_layout.rs`](src/ui_layout.rs) | HiDPI layout geometry, controls/hit-testing, software canvas renderer, and mip-zoom blending |
+| [`src/dialog.rs`](src/dialog.rs) | Win32 Per-Monitor DPI v2 modal dialog, custom popups, async preview worker, and embedded icon |
+| [`tests/plugin_tests.rs`](tests/plugin_tests.rs) | Comprehensive unit, C-ABI, adversarial, and live Win32 UI integration test suite |
+| [`assets/`](assets/) | Original Rusty DDS logo (`logo.svg`, `logo.png`, `logo_256.png`) and multi-res `icon.ico` |
+| [`package.ps1`](package.ps1) | Release packager producing `dist\ig_rusty_dds_win-x64.igplugin.zip` |
+
 ## Build & Test
 
+**Requirements:** Rust (MSVC toolchain on Windows x64) and PowerShell.
+
 ```pwsh
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo build --release
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo build --release --locked
 ```
+
+See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 ## Install / Update in ImageGlass 10
 
@@ -85,3 +118,9 @@ cargo build --release
 ```
 
 Or install manually via **ImageGlass -> Settings -> Plugins -> Add** using `dist\ig_rusty_dds_win-x64.igplugin.zip`. Whenever `ig_rusty_dds.dll` is rebuilt, ImageGlass re-verifies its SHA-256 hash—open **Settings -> Plugins** and click **Rusty DDS -> Trust and enable** once to activate the updated build.
+
+## License & Acknowledgments
+
+- **Rusty DDS** (source code & original logo artwork) is licensed under the **[MIT License](LICENSE)** — Copyright © 2026 CloudyTabzy.
+- Built on [`rusty_dds`](https://github.com/Remade-With-Rust/rusty_dds) and Windows system APIs via [`windows-sys`](https://github.com/microsoft/windows-rs).
+- Plugin ABI and host integration target **ImageGlass 10** (by Duong Dieu Phap; ImageGlass name and logo are trademarks of their respective owner).

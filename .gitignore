@@ -1,3 +1,17 @@
+# Build & packaging outputs
 /target/
 /dist/
-Cargo.lock
+*.pdb
+
+# Local plugin runtime / test artifacts
+*.dds
+dds_encoder.ini
+
+# Editor & OS files
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
+.DS_Store

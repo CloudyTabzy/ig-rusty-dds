@@ -553,18 +553,16 @@ fn encode_handles_npot_and_tiny_dimensions() {
 
 #[test]
 fn d3d9_fixtures_preserve_format_and_mipmap_presence() {
-    let cases = [
+    let tmp = TempDir::new("d3d9_roundtrip");
+    let synth_cases = [
         ("dxt1_mip.dds", FormatSetting::Dxt1, MipmapSetting::Full, D3DFormat::DXT1, true),
         ("dxt5_mip.dds", FormatSetting::Dxt5, MipmapSetting::Full, D3DFormat::DXT5, true),
         ("dxt3_mip.dds", FormatSetting::Dxt3, MipmapSetting::Full, D3DFormat::DXT3, true),
         ("dxt1_nomip.dds", FormatSetting::Dxt1, MipmapSetting::None, D3DFormat::DXT1, false),
     ];
-    let tmp = std::env::temp_dir().join("ig_rusty_dds_d3d9_roundtrip");
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
     let rgba_16x16 = [40u8, 120, 200, 180].repeat(16 * 16);
-
-    for (name, fmt, mips, expected_fmt, expected_mips) in cases {
+    let mut synth_paths = Vec::new();
+    for (name, fmt, mips, expected_fmt, expected_mips) in synth_cases {
         let plan = resolve_encode_plan(
             16,
             16,
@@ -579,14 +577,19 @@ fn d3d9_fixtures_preserve_format_and_mipmap_presence() {
                 ..EncoderConfig::default()
             },
         );
-        let (_dds, orig_bytes) = encode_rgba_with_plan(&rgba_16x16, 16, 16, plan, &|| false).unwrap();
-        let path = tmp.join(name);
-        std::fs::write(&path, &orig_bytes).unwrap();
+        let (_dds, bytes) = encode_rgba_with_plan(&rgba_16x16, 16, 16, plan, &|| false).unwrap();
+        let p = tmp.join(name);
+        std::fs::write(&p, &bytes).unwrap();
+        synth_paths.push((p, expected_fmt, expected_mips));
+    }
 
+    for (path, expected_fmt, expected_mips) in synth_paths {
         let meta = inspect_source_dds(&path).expect("should inspect D3D9 header");
         assert_eq!(meta.container, ContainerKind::D3d9);
         assert_eq!(meta.has_mipmaps, expected_mips);
 
+        // Decode original D3D9 file, convert RGBA -> BGRA as ImageGlass provides, re-encode
+        let orig_bytes = std::fs::read(&path).unwrap();
         let orig_dds = Dds::read(&mut orig_bytes.as_slice()).unwrap();
         let rgba = orig_dds.decode_rgba8(SubresourceId::default()).unwrap();
         let mut bgra = Vec::with_capacity(rgba.pixels.len());
@@ -621,7 +624,6 @@ fn d3d9_fixtures_preserve_format_and_mipmap_presence() {
         assert_eq!(roundtrip.width, rgba.width);
         assert_eq!(roundtrip.height, rgba.height);
     }
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -794,6 +796,7 @@ fn c_abi_encode_static_raster_writes_file_and_validates_inputs() {
             encode_rgba_with_plan(&vec![255u8; 8 * 8 * 4], 8, 8, nomip_plan, &|| false).unwrap();
         std::fs::write(&synth_nomip_src, &synth_src_bytes).unwrap();
         let src_dds_path = to_utf16(synth_nomip_src.to_str().unwrap());
+
         for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
@@ -1848,10 +1851,8 @@ fn c_abi_decodes_d3d9_fixtures_and_applies_full_custom_ini_over_abi() {
     let decode = codec.decode_static_raster.unwrap();
     let free_buf = codec.free_pixel_buffer.unwrap();
 
-    // 1. Decode synthetic D3D9 textures through the C ABI decoder entry points.
-    let d3d9_tmp = std::env::temp_dir().join("ig_rusty_dds_c_abi_d3d9");
-    let _ = std::fs::remove_dir_all(&d3d9_tmp);
-    std::fs::create_dir_all(&d3d9_tmp).unwrap();
+    // 1. Decode synthetic D3D9 textures (DXT1, DXT3, DXT5, no-mip DXT1) through C ABI decoder entry points.
+    let fixture_tmp = TempDir::new("c_abi_d3d9_samples");
     let sample_rgba = [60u8, 140, 210, 160].repeat(16 * 16);
     for (name, fmt, mips) in [
         ("dxt1_mip.dds", FormatSetting::Dxt1, MipmapSetting::Full),
@@ -1874,7 +1875,7 @@ fn c_abi_decodes_d3d9_fixtures_and_applies_full_custom_ini_over_abi() {
             },
         );
         let (_, header) = encode_rgba_with_plan(&sample_rgba, 16, 16, plan, &|| false).unwrap();
-        let p = d3d9_tmp.join(name);
+        let p = fixture_tmp.join(name);
         std::fs::write(&p, &header).unwrap();
         let path_w = to_utf16(p.to_str().unwrap());
         unsafe {
@@ -1894,7 +1895,6 @@ fn c_abi_decodes_d3d9_fixtures_and_applies_full_custom_ini_over_abi() {
             free_buf(&mut buf);
         }
     }
-    let _ = std::fs::remove_dir_all(&d3d9_tmp);
 
     // 2. Verify custom dds_encoder.ini with all v1.0.0 keys drives headless encode_to_path cleanly (race-free).
     let custom_root = std::env::temp_dir().join("ig_rusty_dds_full_ini_abi_test");

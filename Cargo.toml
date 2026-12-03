@@ -3,7 +3,13 @@ name = "ig_rusty_dds"
 version = "1.1.2"
 edition = "2021"
 license = "MIT"
+authors = ["CloudyTabzy"]
 description = "ImageGlass 10 native codec plugin for encoding and decoding DDS textures via rusty_dds"
+repository = "https://github.com/CloudyTabzy/ig-rusty-dds"
+homepage = "https://github.com/CloudyTabzy/ig-rusty-dds"
+readme = "README.md"
+keywords = ["imageglass", "dds", "codec", "plugin", "directdraw"]
+categories = ["multimedia::images", "encoding"]
 
 [lib]
 name = "ig_rusty_dds"
