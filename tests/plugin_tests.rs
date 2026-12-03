@@ -1738,3 +1738,234 @@ fn c_abi_decodes_d3d9_fixtures_and_applies_full_custom_ini_over_abi() {
     assert_eq!(dds.get_num_mipmap_levels(), 4);
     let _ = std::fs::remove_dir_all(&custom_root);
 }
+
+#[cfg(windows)]
+#[test]
+fn dialog_dropdown_click_changes_format_and_saves() {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClientRect, GetWindow, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SendMessageW, GW_OWNER,
+        WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
+
+    let rgba = [90u8, 140, 220, 255].repeat(16 * 16);
+    let out_path = std::env::temp_dir().join("ig_rusty_dds_dropdown_probe.dds");
+    let target_title: Vec<u16> = "Save DDS — ig_rusty_dds_dropdown_probe.dds\0"
+        .encode_utf16()
+        .collect();
+    let fallback_cancel = AtomicBool::new(false);
+
+    let outcome = std::thread::scope(|s| {
+        s.spawn(|| {
+            struct FindMain {
+                title: Vec<u16>,
+                found: isize,
+            }
+            unsafe extern "system" fn find_main_proc(hwnd: HWND, lparam: isize) -> i32 {
+                let ctx = &mut *(lparam as *mut FindMain);
+                if IsWindowVisible(hwnd) == 0 {
+                    return 1;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != std::process::id() {
+                    return 1;
+                }
+                let mut buf = [0u16; 128];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if len > 0 && buf[..len as usize] == ctx.title[..ctx.title.len() - 1] {
+                    ctx.found = hwnd as isize;
+                    return 0;
+                }
+                1
+            }
+
+            struct FindPopup {
+                owner: isize,
+                found: isize,
+            }
+            unsafe extern "system" fn find_popup_proc(hwnd: HWND, lparam: isize) -> i32 {
+                let ctx = &mut *(lparam as *mut FindPopup);
+                if IsWindowVisible(hwnd) == 0 {
+                    return 1;
+                }
+                let own = GetWindow(hwnd, GW_OWNER);
+                if own as isize == ctx.owner {
+                    ctx.found = hwnd as isize;
+                    return 0;
+                }
+                1
+            }
+
+            let find_visible_popup = |owner: HWND| -> HWND {
+                for _ in 0..20 {
+                    let mut fpop = FindPopup {
+                        owner: owner as isize,
+                        found: 0,
+                    };
+                    unsafe {
+                        EnumWindows(Some(find_popup_proc), (&mut fpop as *mut FindPopup) as isize);
+                    }
+                    if fpop.found != 0 {
+                        return fpop.found as HWND;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                std::ptr::null_mut()
+            };
+
+            let click_client = |hwnd: HWND, cx: i32, cy: i32| unsafe {
+                let lp = (((cy & 0xFFFF) << 16) | (cx & 0xFFFF)) as isize;
+                PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lp);
+                PostMessageW(hwnd, WM_LBUTTONUP, 0, lp);
+            };
+
+            let mut main_hwnd: HWND = std::ptr::null_mut();
+            for _ in 0..80 {
+                let mut ctx = FindMain {
+                    title: target_title.clone(),
+                    found: 0,
+                };
+                unsafe {
+                    EnumWindows(Some(find_main_proc), (&mut ctx as *mut FindMain) as isize);
+                }
+                if ctx.found != 0 {
+                    main_hwnd = ctx.found as HWND;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if main_hwnd.is_null() {
+                fallback_cancel.store(true, Ordering::SeqCst);
+                return;
+            }
+
+            let mut cr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let dpi = unsafe {
+                GetClientRect(main_hwnd, &mut cr);
+                GetDpiForWindow(main_hwnd).max(96)
+            };
+            let layout = DialogLayout::compute(cr.right, cr.bottom, dpi);
+            let pad = scale_dip(4, dpi);
+            let row_h = scale_dip(32, dpi);
+
+            // 1. Open Format dropdown and verify WM_MOUSEACTIVATE keeps main dialog active (MA_NOACTIVATE=3)
+            click_client(
+                main_hwnd,
+                layout.format_box.x + layout.format_box.w / 2,
+                layout.format_box.y + layout.format_box.h / 2,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(60));
+
+            let popup_hwnd = find_visible_popup(main_hwnd);
+            if popup_hwnd.is_null() {
+                unsafe {
+                    PostMessageW(main_hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+                }
+                fallback_cancel.store(true, Ordering::SeqCst);
+                return;
+            }
+
+            let mut pr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            unsafe {
+                GetWindowRect(popup_hwnd, &mut pr);
+            }
+            let click_screen_x = pr.left + (pr.right - pr.left) / 2;
+            let click_screen_y = pr.top + pad + 5 * row_h + row_h / 2;
+            let nchit_lp = (((click_screen_y & 0xFFFF) << 16) | (click_screen_x & 0xFFFF)) as isize;
+            let nc_res = unsafe { SendMessageW(popup_hwnd, 0x0084, 0, nchit_lp) };
+            assert_eq!(nc_res, 1, "popup client area should hit-test HTCLIENT");
+            let ma_res = unsafe {
+                SendMessageW(
+                    popup_hwnd,
+                    0x0021,
+                    main_hwnd as usize,
+                    (1 | (WM_LBUTTONDOWN << 16)) as isize,
+                )
+            };
+            assert_eq!(
+                ma_res, 3,
+                "popup WM_MOUSEACTIVATE must return MA_NOACTIVATE (3) so mousedown doesn't close popup"
+            );
+
+            // Defend even against WM_ACTIVATE(WA_INACTIVE, popup_hwnd)
+            unsafe {
+                SendMessageW(main_hwnd, WM_ACTIVATE, 0, popup_hwnd as isize);
+            }
+            assert_ne!(unsafe { IsWindowVisible(popup_hwnd) }, 0);
+
+            // Select row 5 (BC7) via click
+            click_client(
+                popup_hwnd,
+                (pr.right - pr.left) / 2,
+                pad + 5 * row_h + row_h / 2,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            assert_eq!(unsafe { IsWindowVisible(popup_hwnd) }, 0);
+
+            // 2. Open Mipmaps dropdown and select row 4 (None -> 1 level) via click
+            click_client(
+                main_hwnd,
+                layout.mipmaps_box.x + layout.mipmaps_box.w / 2,
+                layout.mipmaps_box.y + layout.mipmaps_box.h / 2,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let popup2 = find_visible_popup(main_hwnd);
+            assert!(!popup2.is_null());
+            unsafe {
+                GetWindowRect(popup2, &mut pr);
+            }
+            click_client(popup2, (pr.right - pr.left) / 2, pad + 4 * row_h + row_h / 2);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+
+            unsafe {
+                PostMessageW(main_hwnd, WM_KEYDOWN, VK_RETURN as usize, 0);
+            }
+        });
+
+        let input = DialogInput {
+            rgba: &rgba,
+            width: 16,
+            height: 16,
+            preserve_alpha: false,
+            has_real_alpha: false,
+            host_quality: 100,
+            source_meta: None,
+            dest_path: &out_path,
+            host_config_dir: None,
+            initial_config: EncoderConfig::default(),
+            is_canceled: &|| fallback_cancel.load(Ordering::Relaxed),
+        };
+        show_export_dialog(&input)
+    });
+
+    match outcome {
+        DialogOutcome::Save { dds_bytes, .. } => {
+            let dds = Dds::read(&mut dds_bytes.as_slice()).unwrap();
+            assert_eq!(
+                dds.get_dxgi_format(),
+                Some(DxgiFormat::BC7_UNorm),
+                "clicking BC7 in Format dropdown should switch output format from default DXT1 to BC7"
+            );
+            assert_eq!(
+                dds.get_num_mipmap_levels(),
+                1,
+                "clicking None in Mipmaps dropdown should disable mip chain"
+            );
+        }
+        other => panic!("expected Save outcome after clicking popup options + Enter, got {other:?}"),
+    }
+}

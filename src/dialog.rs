@@ -152,8 +152,11 @@ mod win32_ui {
         }
     }
 
+    const WM_MOVE_CONST: u32 = 0x0003;
+    const WM_MOUSEACTIVATE_CONST: u32 = 0x0021;
     const WM_MOUSELEAVE_CONST: u32 = 0x02A3;
     const WM_APP_ENCODE_DONE: u32 = 0x8001;
+    const MA_NOACTIVATE_CONST: LRESULT = 3;
     const TIMER_CANCEL_POLL: usize = 1;
 
     static CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1766,6 +1769,10 @@ mod win32_ui {
         let ctrl = &mut *ptr;
 
         match msg {
+            0x0021 => {
+                eprintln!("[popup] WM_MOUSEACTIVATE -> DefWindowProc");
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1775,6 +1782,10 @@ mod win32_ui {
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
                 mmi.ptMinTrackSize.x = scale_dip(740, ctrl.dpi);
                 mmi.ptMinTrackSize.y = scale_dip(540, ctrl.dpi);
+                0
+            }
+            WM_MOVE_CONST => {
+                ctrl.close_popup();
                 0
             }
             WM_SIZE => {
@@ -2028,13 +2039,17 @@ mod win32_ui {
                 0
             }
             WM_ACTIVATE => {
-                if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                if (wparam & 0xFFFF) as u32 == WA_INACTIVE
+                    && lparam != ctrl.popup.hwnd as isize
+                {
                     ctrl.close_popup();
                 }
                 0
             }
             WM_KILLFOCUS => {
-                ctrl.close_popup();
+                if wparam != ctrl.popup.hwnd as usize {
+                    ctrl.close_popup();
+                }
                 0
             }
             WM_APP_ENCODE_DONE => {
@@ -2102,12 +2117,33 @@ mod win32_ui {
         }
         let ctrl = &mut *ptr;
 
+        let popup_row_at = |x: i32, y: i32, cr: &RECT, ctrl: &DialogController<'_>| -> Option<usize> {
+            let pad = scale_dip(4, ctrl.dpi);
+            let row_h = scale_dip(32, ctrl.dpi).max(1);
+            if x < 0 || x >= cr.right || y < pad {
+                return None;
+            }
+            let row = ((y - pad) / row_h) as usize;
+            (row < ctrl.popup.items.len()).then_some(row)
+        };
+
         match msg {
+            WM_MOUSEACTIVATE_CONST => {
+                // Keep main dialog active & focused when user clicks an item in the popup list.
+                MA_NOACTIVATE_CONST
+            }
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_ERASEBKGND => 1,
+            WM_SETCURSOR => {
+                if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_PAINT => {
                 let mut cr = RECT {
                     left: 0,
@@ -2127,19 +2163,15 @@ mod win32_ui {
             }
             WM_MOUSEMOVE => {
                 track_leave(hwnd, &mut ctrl.tracking_popup_leave);
-                let (_x, y) = signed_xy(lparam);
-                let pad = scale_dip(4, ctrl.dpi);
-                let row_h = scale_dip(32, ctrl.dpi).max(1);
-                let idx = if y >= pad {
-                    let row = ((y - pad) / row_h) as usize;
-                    if row < ctrl.popup.items.len() {
-                        Some(row)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                let (x, y) = signed_xy(lparam);
+                let mut cr = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
                 };
+                GetClientRect(hwnd, &mut cr);
+                let idx = popup_row_at(x, y, &cr, ctrl);
                 if idx != ctrl.popup.hover_index {
                     ctrl.popup.hover_index = idx;
                     InvalidateRect(hwnd, null(), 0);
@@ -2154,16 +2186,40 @@ mod win32_ui {
                 }
                 0
             }
+            WM_LBUTTONDOWN => {
+                let (x, y) = signed_xy(lparam);
+                let mut cr = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                GetClientRect(hwnd, &mut cr);
+                ctrl.popup.hover_index = popup_row_at(x, y, &cr, ctrl);
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_LBUTTONUP => {
-                let (_x, y) = signed_xy(lparam);
-                let pad = scale_dip(4, ctrl.dpi);
-                let row_h = scale_dip(32, ctrl.dpi).max(1);
-                if y >= pad {
-                    let row = ((y - pad) / row_h) as usize;
-                    if row < ctrl.popup.items.len() {
-                        ctrl.apply_popup_selection(row);
-                    }
+                ReleaseCapture();
+                let (x, y) = signed_xy(lparam);
+                let mut cr = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                GetClientRect(hwnd, &mut cr);
+                if let Some(row) = popup_row_at(x, y, &cr, ctrl) {
+                    ctrl.apply_popup_selection(row);
+                } else {
+                    ctrl.close_popup();
                 }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                ctrl.popup.hover_index = None;
+                InvalidateRect(hwnd, null(), 0);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
